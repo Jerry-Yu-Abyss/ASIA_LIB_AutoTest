@@ -54,6 +54,7 @@ class TestWindow:
         self.running = False
         self.stop_requested = False
         self.closing = False
+        self.login_platform: str | None = None
 
         frame = ttk.Frame(self.root, padding=16)
         frame.pack(fill="both", expand=True)
@@ -78,6 +79,16 @@ class TestWindow:
                                        variable=self.all_suites, command=self.refresh_choices)
         self.all_box.pack(side="left", padx=(18, 0))
         self.refresh_choices()
+
+        login_row = ttk.Frame(frame)
+        login_row.pack(fill="x", pady=(10, 0))
+        ttk.Label(login_row, text="單獨測試登入").pack(side="left")
+        self.login_buttons = []
+        for platform in FUNCTIONS:
+            button = ttk.Button(login_row, text=f"{platform}登入測試",
+                                command=lambda name=platform: self.start(login_platform=name))
+            button.pack(side="left", padx=(8, 0))
+            self.login_buttons.append(button)
 
         progress_row = ttk.Frame(frame)
         progress_row.pack(fill="x", pady=(10, 0))
@@ -287,20 +298,30 @@ class TestWindow:
             return
         self.schedule_status.set("尚未設定排程")
 
-    def start(self, line_test: bool = False) -> None:
+    def start(self, line_test: bool = False, login_platform: str | None = None) -> None:
         if self.running:
             return
         if not environment_ready(ROOT):
             messagebox.showerror("尚未安裝環境", "專案環境尚未在這台電腦及目前位置建立。\n請先開啟環境設置資料夾執行一鍵安裝。")
             return
-        if not RUNNER.is_file():
-            messagebox.showerror("找不到檢測程式", f"找不到 {RUNNER.name}")
-            return
-        selected = "全部" if self.all_suites.get() else self.suite.get()
-        command = build_command(selected, self.send_line.get(), self.show_browser.get(),
-                                line_test, self.broadcast.get())
+        if login_platform is not None:
+            command = [str(PYTHON), "-u", "-m", "平台登入測試", login_platform]
+            if not self.show_browser.get():
+                command.append("--headless")
+            status = f"正在使用系統設定的測試帳號登入{login_platform}…"
+        else:
+            if not RUNNER.is_file():
+                messagebox.showerror("找不到檢測程式", f"找不到 {RUNNER.name}")
+                return
+            selected = "全部" if self.all_suites.get() else self.suite.get()
+            command = build_command(selected, self.send_line.get(), self.show_browser.get(),
+                                    line_test, self.broadcast.get())
+            status = "正在執行 LINE 連線測試..." if line_test else f"正在執行：{selected}"
+        self.login_platform = login_platform
         self.running = True
         self.stop_requested = False
+        for button in self.login_buttons:
+            button.configure(state="disabled")
         self.start_button.configure(state="disabled")
         self.line_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
@@ -311,7 +332,7 @@ class TestWindow:
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
-        self.status.set("正在執行 LINE 連線測試..." if line_test else f"正在執行：{selected}")
+        self.status.set(status)
         self.append("開始執行，請稍候...\n\n")
         threading.Thread(target=self.worker, args=(command,), daemon=True).start()
 
@@ -360,6 +381,8 @@ class TestWindow:
                     self.append(str(value))
                 else:
                     self.running = False
+                    for button in self.login_buttons:
+                        button.configure(state="normal")
                     self.start_button.configure(state="normal")
                     self.line_button.configure(state="normal")
                     self.stop_button.configure(state="disabled")
@@ -372,6 +395,9 @@ class TestWindow:
                         self.append(f"\n[FAIL] {value}\n")
                     elif self.stop_requested:
                         self.status.set("已停止")
+                    elif self.login_platform is not None:
+                        result = "登入成功" if value == 0 else "未確認登入成功"
+                        self.status.set(f"{self.login_platform}{result}")
                     elif value == 0:
                         self.status.set("檢測通過")
                     elif value == 1:

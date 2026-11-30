@@ -96,20 +96,27 @@ def wait_for_captcha_image(driver, timeout: int = 20):
         raise CaptchaImageTimeout("驗證碼圖片未能載入") from None
 
 
-def open_login_form(driver, target_url: str, config: dict):
-    """開啟登入視窗並填入帳密，回傳目前的驗證碼圖片元素。"""
+def fill_login_form(driver, target_url: str, config: dict) -> None:
+    """開啟圖書館登入視窗並填入測試帳密。"""
     driver.switch_to.default_content()
     get_with_retries(driver, target_url)
     driver.find_element(By.LINK_TEXT, "登入").click()
     frame = WebDriverWait(driver, 20).until(
         EC.presence_of_element_located((By.CSS_SELECTOR, "iframe[src*='login_iframe.cfm']"))
     )
-    if urlparse(frame.get_attribute("src")).netloc != LIBRARY_DOMAIN:
+    frame_url = urlparse(frame.get_attribute("src"))
+    if frame_url.scheme != "https" or frame_url.netloc != LIBRARY_DOMAIN:
         raise RuntimeError("登入視窗不在預期的圖書館網域")
     driver.switch_to.frame(frame)
     WebDriverWait(driver, 20).until(EC.visibility_of_element_located((By.ID, "hidid")))
+    if driver.execute_script("return location.origin") != f"https://{LIBRARY_DOMAIN}":
+        raise RuntimeError("登入視窗不在預期的圖書館網域")
     driver.find_element(By.ID, "hidid").send_keys(config["username"])
     driver.find_element(By.ID, "password").send_keys(config["password"])
+
+
+def open_login_form(driver, target_url: str, config: dict):
+    fill_login_form(driver, target_url, config)
     return wait_for_captcha_image(driver)
 
 

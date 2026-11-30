@@ -43,6 +43,7 @@ def main() -> int:
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--report-json", type=Path)
+    parser.add_argument("--login-only", action="store_true", help="確認登入後即結束檢測")
     args = parser.parse_args()
     if args.timeout < 30:
         parser.error("--timeout 至少為 30 秒")
@@ -56,7 +57,10 @@ def main() -> int:
         driver = open_page(headless=args.headless)
         driver.set_page_load_timeout(args.timeout)
         login(driver, TARGET_URL, config, mode, allow_manual_fallback=not args.non_interactive)
-        result = check_shelf(driver)
+        if args.login_only:
+            result.update(success=True, url=driver.current_url)
+        else:
+            result = check_shelf(driver)
     except Exception as exc:
         result["reason"] = str(exc).splitlines()[0] or type(exc).__name__
     finally:
@@ -64,7 +68,9 @@ def main() -> int:
             driver.quit()
         if args.report_json:
             args.report_json.write_text(json.dumps([result], ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[{'PASS' if result['success'] else 'FAIL'}] 我的書房登入檢測：{result['reason'] or '登入後已開啟我的書房'}", flush=True)
+    label = "圖書館登入" if args.login_only else "我的書房登入檢測"
+    success_message = "已確認登入" if args.login_only else "登入後已開啟我的書房"
+    print(f"[{'PASS' if result['success'] else 'FAIL'}] {label}：{result['reason'] or success_message}", flush=True)
     return 0 if result["success"] else 1
 
 

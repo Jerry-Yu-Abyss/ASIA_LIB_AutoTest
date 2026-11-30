@@ -33,6 +33,7 @@ SUITES = (
 )
 SUITE_RUNTIME_LIMITS = {"館藏查詢": 240, "網路書店推薦": 480, "我的書房": 300, "新書輪播": 180,
                         "電子資源列表": 1200, "電子資源登入": 300}
+DEFAULT_TIMEOUT = 180
 
 def load_line_config(path: Path = LINE_CONFIG, *, broadcast: bool = False) -> tuple[str, str | None]:
     settings = {}
@@ -142,21 +143,29 @@ def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
                       "reason": "結束碼異常，請查本機紀錄", "url": fallback})
     return cases or normalize(name, None, code, fallback)
 
-def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
-              max_runtime: int, stamp: str, headless: bool = False) -> tuple[int, list[dict], Path]:
-    name, script, fallback = suite
-    stem = f"{stamp}_{Path(script).stem}"
-    report = REPORT_DIR / f"{stem}.json"
-    log = REPORT_DIR / f"{stem}.log"
+def suite_command(suite: tuple[str, str, str], *, headless: bool = False, report: Path | None = None,
+                 seed: int | None = None, timeout: int = DEFAULT_TIMEOUT) -> list[str]:
+    name, script, _ = suite
     module = f"{'電子資源' if name.startswith('電子資源') else '圖書館.檢測功能'}.{Path(script).stem}"
-    cmd = [sys.executable, "-u", "-m", module,
-           "--report-json", str(report), "--non-interactive"]
+    cmd = [sys.executable, "-u", "-m", module, "--non-interactive"]
+    if report is not None:
+        cmd += ["--report-json", str(report)]
     if headless:
         cmd.append("--headless")
     if name in ("網路書店推薦", "我的書房", "電子資源列表", "電子資源登入"):
         cmd += ["--captcha-mode", "tesseract", "--timeout", str(timeout)]
     if seed is not None and script in ("館藏查詢.py", "網路書店推薦.py"):
         cmd += ["--seed", str(seed)]
+    return cmd
+
+
+def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
+              max_runtime: int, stamp: str, headless: bool = False) -> tuple[int, list[dict], Path]:
+    name, script, fallback = suite
+    stem = f"{stamp}_{Path(script).stem}"
+    report = REPORT_DIR / f"{stem}.json"
+    log = REPORT_DIR / f"{stem}.log"
+    cmd = suite_command(suite, headless=headless, report=report, seed=seed, timeout=timeout)
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     connection_error = False
@@ -280,7 +289,7 @@ def main() -> int:
     parser.add_argument("--line-config", type=Path, default=LINE_CONFIG)
     parser.add_argument("--broadcast", action="store_true", help="將 LINE 回報傳給所有官方帳號好友；預設只傳給設定的 User ID")
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     parser.add_argument("--max-runtime", type=int, help="覆寫每項測試上限秒數；未指定時依項目設定")
     parser.add_argument("--headless", action="store_true", help="背景執行 Chrome；預設顯示瀏覽器")
     parser.add_argument("--only", choices=[suite[0] for suite in SUITES],

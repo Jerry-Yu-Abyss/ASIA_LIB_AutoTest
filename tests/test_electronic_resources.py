@@ -17,23 +17,65 @@ class ElectronicResourcesTests(unittest.TestCase):
         driver.current_url = "https://example.org/user/profile/"
         self.assertFalse(erm.authenticated(driver))
 
-    def test_no_captcha_does_not_invoke_ocr(self):
-        form, username, password, button = (Mock() for _ in range(4))
-        form.find_elements.return_value = [button]
-        with patch.object(erm, "login_form", return_value=(form, username, password)), \
-             patch.object(erm, "captcha_controls", return_value=(None, None)), \
-             patch.object(erm, "tesseract_command") as ocr, \
-             patch.object(erm, "WebDriverWait") as wait:
-            wait.return_value.until.return_value = True
-            erm.submit_login(Mock(), {"username": "example", "password": "example"}, "tesseract", False)
-        button.click.assert_called_once()
-        ocr.assert_not_called()
+    def test_waits_for_captcha_field_and_rendered_image(self):
+        form, field, image = Mock(), Mock(), Mock()
+        field.is_displayed.return_value = field.is_enabled.return_value = True
+        image.is_displayed.return_value = True
+        image.get_property.side_effect = {"complete": True, "naturalWidth": 80}.__getitem__
+
+        def check_readiness(ready):
+            form.find_elements.return_value = []
+            self.assertFalse(ready(form))
+            form.find_elements.side_effect = lambda _, selector: [field] if selector == erm.CAPTCHA_INPUT else [image]
+            image.size = {"width": 80, "height": 0}
+            self.assertFalse(ready(form))
+            image.size = {"width": 80, "height": 24}
+            return ready(form)
+
+        with patch.object(erm, "WebDriverWait") as wait:
+            wait.return_value.until.side_effect = check_readiness
+            self.assertEqual(erm.captcha_controls(form), (field, image))
+
+    def test_captcha_load_timeout_stops_before_submission(self):
+        form = Mock()
+        with patch.object(erm, "login_form", return_value=(form, Mock(), Mock())), \
+             patch.object(erm, "tesseract_command") as ocr, patch.object(erm, "WebDriverWait") as wait:
+            wait.return_value.until.side_effect = erm.TimeoutException()
+            with self.assertRaisesRegex(RuntimeError, "未送出登入"):
+                erm.submit_login(Mock(), {"username": "example", "password": "example"}, "tesseract", False)
+            ocr.assert_not_called()
+            form.find_elements.assert_not_called()
 
     def test_manual_captcha_rejected_before_opening_form_in_scheduled_run(self):
         with patch.object(erm, "login_form") as form:
             with self.assertRaisesRegex(RuntimeError, "無人值守模式"):
                 erm.submit_login(None, {}, "manual", False)
         form.assert_not_called()
+
+    def test_final_ocr_timeout_prompts_only_when_manual_input_is_allowed(self):
+        config = {"username": "example", "password": "example"}
+        for allow_manual in (True, False):
+            with self.subTest(allow_manual=allow_manual):
+                field, image, form, button = Mock(), Mock(), Mock(), Mock()
+                form.find_elements.return_value = [button]
+                prompt = Mock(return_value="0123")
+                results = [[] for _ in range(4)] + [RuntimeError("Tesseract 辨識逾時")]
+                with patch.object(erm, "login_form", return_value=(form, Mock(), Mock())), \
+                     patch.object(erm, "captcha_controls", return_value=(field, image)), \
+                     patch.object(erm, "tesseract_command"), patch.object(erm, "get_with_retries"), \
+                     patch.object(erm, "recognize_tesseract", side_effect=results), patch.object(erm, "WebDriverWait"):
+                    if allow_manual:
+                        erm.submit_login(Mock(), config, "tesseract", True, prompt)
+                        prompt.assert_called_once()
+                        self.assertIs(prompt.call_args.args[0], image)
+                        self.assertIn("第 5 輪", prompt.call_args.args[1])
+                        field.send_keys.assert_called_once_with("0123")
+                        button.click.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "辨識逾時"):
+                            erm.submit_login(Mock(), config, "tesseract", False, prompt)
+                        prompt.assert_not_called()
+                        button.click.assert_not_called()
 
     def test_captcha_requires_four_ascii_digits_before_submission(self):
         config = {"username": "example", "password": "example"}

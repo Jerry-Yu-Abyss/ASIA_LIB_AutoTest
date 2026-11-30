@@ -12,6 +12,23 @@ from LINE通知 import run_and_notify as notify
 
 
 class ShelfTests(unittest.TestCase):
+    def test_login_only_and_full_suite_use_the_same_login(self):
+        for login_only, login_error in ((True, None), (False, None), (True, RuntimeError("登入失敗"))):
+            with self.subTest(login_only=login_only, login_error=login_error):
+                argv = ["我的書房.py", "--non-interactive"] + (["--login-only"] if login_only else [])
+                with patch.object(sys, "argv", argv), patch.object(shelf, "load_config", return_value={}), \
+                     patch.object(shelf, "open_page") as open_page, \
+                     patch.object(shelf, "login", side_effect=login_error) as login, \
+                     patch.object(shelf, "check_shelf", return_value={"success": True, "reason": ""}) as check:
+                    self.assertEqual(shelf.main(), int(login_error is not None))
+                    driver = open_page.return_value
+                    login.assert_called_once_with(driver, shelf.TARGET_URL, {}, "tesseract", allow_manual_fallback=False)
+                    if login_only:
+                        check.assert_not_called()
+                    else:
+                        check.assert_called_once_with(driver)
+                    driver.quit.assert_called_once()
+
     def test_shelf_runs_after_bookstore_with_automatic_captcha(self):
         names = [suite[0] for suite in notify.SUITES]
         self.assertEqual(names, ["館藏查詢", "網路書店推薦", "我的書房", "新書輪播",

@@ -7,7 +7,9 @@ import queue
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import 平台登入測試 as platform_login
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +20,31 @@ loader.exec_module(gui)
 
 
 class GuiCommandTests(unittest.TestCase):
+    def test_platform_login_launches_only_the_selected_platform(self):
+        for platform in ("圖書館", "電子資源"):
+            with self.subTest(platform=platform):
+                window = Mock(running=False, login_buttons=[Mock(), Mock()])
+                with patch.object(gui, "environment_ready", return_value=True), \
+                     patch.object(gui.threading, "Thread") as thread:
+                    gui.TestWindow.start(window, login_platform=platform)
+                command, = thread.call_args.kwargs["args"]
+                self.assertEqual(command, [str(gui.PYTHON), "-u", "-m", "平台登入測試", platform])
+                self.assertEqual(window.login_platform, platform)
+                thread.return_value.start.assert_called_once()
+
+    def test_quick_login_reuses_full_suite_and_propagates_result(self):
+        for platform, name in (("圖書館", "我的書房"), ("電子資源", "電子資源登入")):
+            suite = next(item for item in platform_login.SUITES if item[0] == name)
+            for headless, code in ((True, 1), (False, 0)):
+                with self.subTest(platform=platform, headless=headless):
+                    with patch.object(platform_login.subprocess, "run") as execute:
+                        execute.return_value.returncode = code
+                        self.assertEqual(platform_login.run(platform, headless), code)
+                    expected = platform_login.suite_command(suite, headless=headless)
+                    if platform == "圖書館":
+                        expected.append("--login-only")
+                    execute.assert_called_once_with(expected, cwd=ROOT, check=False)
+
     def test_single_suite_shows_browser_and_sends_line(self):
         command = gui.build_command("網路書店推薦", send_line=True, show_browser=True)
         self.assertEqual(command[-2:], ["--only", "網路書店推薦"])

@@ -10,7 +10,7 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-from selenium.common.exceptions import NoAlertPresentException, TimeoutException
+from selenium.common.exceptions import NoAlertPresentException, StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -51,22 +51,29 @@ def login_form(driver):
     username = next((e for e in candidates if e.is_displayed() and e.is_enabled()), None)
     if username is None:
         raise RuntimeError("電子資源登入頁找不到帳號欄位")
+    page = urlsplit(driver.current_url)
+    if page.scheme != "https" or page.netloc != HOST:
+        raise RuntimeError("電子資源登入頁不在預期的網域")
     return form, username, password
 
 
 def captcha_controls(form):
-    fields = form.find_elements(By.CSS_SELECTOR, CAPTCHA_INPUT)
-    field = next((e for e in fields if e.is_displayed() and e.is_enabled()), None)
-    if field is None:
-        return None, None
-    images = form.find_elements(By.CSS_SELECTOR, CAPTCHA_IMAGE)
-    image = next((e for e in images if e.is_displayed()), None)
-    if image is None:
-        raise RuntimeError("電子資源頁面有驗證碼欄位，但找不到驗證碼圖片")
-    WebDriverWait(form.parent, 15).until(
-        lambda _: image.get_property("complete") and image.get_property("naturalWidth") > 0
-    )
-    return field, image
+    def ready(current_form):
+        fields = current_form.find_elements(By.CSS_SELECTOR, CAPTCHA_INPUT)
+        field = next((e for e in fields if e.is_displayed() and e.is_enabled()), None)
+        if field is None:
+            return False
+        for image in current_form.find_elements(By.CSS_SELECTOR, CAPTCHA_IMAGE):
+            if image.is_displayed() and image.get_property("complete") and image.get_property("naturalWidth") > 0:
+                size = image.size
+                if size["width"] > 0 and size["height"] > 0:
+                    return field, image
+        return False
+
+    try:
+        return WebDriverWait(form, 20, ignored_exceptions=(StaleElementReferenceException,)).until(ready)
+    except TimeoutException:
+        raise RuntimeError("電子資源驗證碼欄位或圖片未能載入，未送出登入") from None
 
 
 def authenticated(driver) -> bool:
@@ -100,8 +107,16 @@ def submit_login(driver, config: dict, mode: str, allow_manual_fallback: bool,
             if mode == "manual":
                 answer = captcha_prompt(image)
             else:
-                tesseract_command()
-                answers = recognize_tesseract(image.screenshot_as_png)
+                try:
+                    tesseract_command()
+                    answers = recognize_tesseract(image.screenshot_as_png)
+                except RuntimeError as exc:
+                    if attempt < MAX_CAPTCHA_ATTEMPTS or not allow_manual_fallback:
+                        raise
+                    answers = []
+                    failure_reason = str(exc)
+                else:
+                    failure_reason = "驗證碼辨識未一致"
                 answer = next((value for value in answers if value and answers.count(value) >= 2), "")
                 if not answer:
                     if attempt < MAX_CAPTCHA_ATTEMPTS:
@@ -109,7 +124,7 @@ def submit_login(driver, config: dict, mode: str, allow_manual_fallback: bool,
                         continue
                     if not allow_manual_fallback:
                         raise RuntimeError("驗證碼多次辨識未一致，未送出登入")
-                    answer = captcha_prompt(image, "自動辨識未成功，請手動確認驗證碼。")
+                    answer = captcha_prompt(image, f"第 {attempt} 輪自動辨識未成功（{failure_reason}），請輸入圖中的 4 位數字。")
             if not re.fullmatch(r"[0-9]{4}", answer):
                 raise RuntimeError("電子資源驗證碼需為 4 位半形數字，未送出登入")
             field.clear()
