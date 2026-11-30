@@ -12,6 +12,7 @@ from tkinter import messagebox, scrolledtext, ttk
 
 from 排程設置 import schedule_tasks
 from 圖書館.環境檢查 import environment_ready
+from 圖書館.調用子程式.本機驗證碼 import save_selected_model, selected_model
 from 電子資源 import 進度
 
 
@@ -90,6 +91,18 @@ class TestWindow:
             button.pack(side="left", padx=(8, 0))
             self.login_buttons.append(button)
 
+        model_row = ttk.Frame(frame)
+        model_row.pack(fill="x", pady=(10, 0))
+        try:
+            self.model = selected_model()
+        except RuntimeError as exc:
+            messagebox.showerror("無法讀取模型設定", str(exc))
+            self.model = "tesseract"
+        self.model_label = tk.StringVar(value=f"驗證碼模型：{self.model_name()}")
+        ttk.Label(model_row, textvariable=self.model_label).pack(side="left")
+        self.model_button = ttk.Button(model_row, text="切換模型", command=self.switch_model)
+        self.model_button.pack(side="left", padx=(12, 0))
+
         progress_row = ttk.Frame(frame)
         progress_row.pack(fill="x", pady=(10, 0))
         self.progress_status = tk.StringVar(value="電子資源進度尚未讀取")
@@ -161,6 +174,22 @@ class TestWindow:
         self.log.insert("end", line)
         self.log.see("end")
         self.log.configure(state="disabled")
+
+    def model_name(self) -> str:
+        return "PaddleOCR" if self.model == "paddleocr" else "Tesseract"
+
+    def switch_model(self) -> None:
+        if self.running:
+            return
+        mode = "paddleocr" if self.model == "tesseract" else "tesseract"
+        try:
+            save_selected_model(mode)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("無法儲存模型設定", str(exc))
+            return
+        self.model = mode
+        self.model_label.set(f"驗證碼模型：{self.model_name()}")
+        self.append(f"驗證碼模型已切換為 {self.model_name()}，後續登入與排程將使用此設定。\n")
 
     def change_category(self, _event=None) -> None:
         self.suite.set(FUNCTIONS[self.category.get()][0])
@@ -306,6 +335,8 @@ class TestWindow:
             return
         if login_platform is not None:
             command = [str(PYTHON), "-u", "-m", "平台登入測試", login_platform]
+            if login_platform == "電子資源":
+                command.append("--captcha-dialog")
             if not self.show_browser.get():
                 command.append("--headless")
             status = f"正在使用系統設定的測試帳號登入{login_platform}…"
@@ -329,6 +360,7 @@ class TestWindow:
         self.category_box.configure(state="disabled")
         self.all_box.configure(state="disabled")
         self.progress_button.configure(state="disabled")
+        self.model_button.configure(state="disabled")
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
@@ -388,6 +420,7 @@ class TestWindow:
                     self.stop_button.configure(state="disabled")
                     self.all_box.configure(state="normal")
                     self.progress_button.configure(state="normal")
+                    self.model_button.configure(state="normal")
                     self.refresh_choices()
                     self.refresh_progress()
                     if kind == "error":

@@ -1,13 +1,82 @@
-"""使用本機 Tesseract 對同一張驗證碼做保守的交叉確認。"""
+"""本機驗證碼模型、選擇設定與多倍率辨識。"""
 
+from functools import lru_cache
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
+from threading import Lock
 
 from PIL import Image, ImageOps
+
+MODEL_SETTINGS = Path(__file__).resolve().parents[2] / "config" / "captcha.local.json"
+PADDLE_MODEL = "en_PP-OCRv5_mobile_rec"
+PADDLE_LOCK = Lock()
+
+
+def selected_model(default: str = "tesseract") -> str:
+    if not MODEL_SETTINGS.exists():
+        return default
+    try:
+        mode = json.loads(MODEL_SETTINGS.read_text(encoding="utf-8"))["mode"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError("無法讀取驗證碼模型設定") from exc
+    if mode not in ("tesseract", "paddleocr"):
+        raise RuntimeError("驗證碼模型設定必須是 tesseract 或 paddleocr")
+    return mode
+
+
+def save_selected_model(mode: str) -> None:
+    if mode not in ("tesseract", "paddleocr"):
+        raise ValueError("請選擇 Tesseract 或 PaddleOCR")
+    MODEL_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=MODEL_SETTINGS.parent,
+                                         delete=False) as output:
+            temporary = Path(output.name)
+            json.dump({"mode": mode}, output)
+        temporary.replace(MODEL_SETTINGS)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+@lru_cache(maxsize=1)
+def paddle_model():
+    """第一次使用下載官方權重，之後重用本機快取。"""
+    try:
+        from paddleocr import TextRecognition
+        return TextRecognition(model_name=PADDLE_MODEL, device="cpu", enable_mkldnn=False)
+    except ImportError as exc:
+        raise RuntimeError("PaddleOCR 尚未安裝，請重新執行環境設置的一鍵安裝") from exc
+    except Exception as exc:
+        raise RuntimeError("PaddleOCR 初始化失敗，請確認模型下載連線與本機環境") from exc
+
+
+def recognize_paddleocr(png: bytes) -> list[str]:
+    try:
+        import numpy as np
+        original = Image.open(BytesIO(png)).convert("RGB")
+        images = [np.asarray(original.resize(
+            (original.width * scale, original.height * scale), Image.Resampling.LANCZOS
+        ))[:, :, ::-1].copy() for scale in (1, 2, 3)]
+        with PADDLE_LOCK:
+            results = list(paddle_model().predict(input=images, batch_size=3))
+        answers = []
+        for result in results:
+            candidate = result["rec_text"].strip()
+            answers.append(candidate if re.fullmatch(r"[A-Za-z0-9]{3,10}", candidate)
+                           and float(result["rec_score"]) >= 0.6 else "")
+        return answers
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError("PaddleOCR 辨識失敗，請確認圖片與模型環境") from exc
 
 
 def tesseract_command() -> str:

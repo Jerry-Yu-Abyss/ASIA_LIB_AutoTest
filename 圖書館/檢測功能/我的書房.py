@@ -38,7 +38,7 @@ def check_shelf(driver) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description="登入後檢查我的書房會員頁")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--captcha-mode", choices=("manual", "tesseract"))
+    parser.add_argument("--captcha-mode", choices=("manual", "tesseract", "paddleocr"))
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--timeout", type=int, default=180)

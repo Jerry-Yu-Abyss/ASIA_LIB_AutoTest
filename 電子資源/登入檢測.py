@@ -17,7 +17,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from 圖書館.調用子程式.帳號登入 import (
     DEFAULT_CONFIG, MAX_CAPTCHA_ATTEMPTS, load_config, prompt_captcha, resolve_captcha_mode,
 )
-from 圖書館.調用子程式.本機驗證碼 import recognize_tesseract, tesseract_command
+from 圖書館.調用子程式.本機驗證碼 import recognize_paddleocr, recognize_tesseract, tesseract_command
 from 圖書館.調用子程式.查詢共用 import open_page
 from 圖書館.調用子程式.網頁載入 import get_with_retries
 
@@ -89,6 +89,41 @@ def authenticated(driver) -> bool:
     )
 
 
+def prompt_captcha_dialog(image, message: str = "") -> str:
+    import tkinter as tk
+    from tkinter import simpledialog, ttk
+
+    class CaptchaDialog(simpledialog.Dialog):
+        def body(self, frame):
+            self.hint = tk.StringVar(value=message or "請輸入圖片中的驗證碼。")
+            ttk.Label(frame, textvariable=self.hint).pack()
+            self.picture = tk.PhotoImage(data=image.screenshot_as_png, format="png")
+            ttk.Label(frame, image=self.picture).pack(pady=8)
+            self.entry = ttk.Entry(frame)
+            self.entry.pack()
+            return self.entry
+
+        def validate(self):
+            if self.entry.get().strip():
+                return True
+            self.hint.set("請先輸入圖片中的驗證碼。")
+            self.entry.selection_range(0, "end")
+            return False
+
+        def apply(self):
+            self.result = self.entry.get().strip()
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        answer = CaptchaDialog(root, "電子資源登入驗證碼").result
+    finally:
+        root.destroy()
+    if answer is None:
+        raise RuntimeError("已取消驗證碼輸入，未送出登入")
+    return answer
+
+
 def submit_login(driver, config: dict, mode: str, allow_manual_fallback: bool,
                  captcha_prompt: Callable | None = None) -> None:
     captcha_prompt = captcha_prompt or prompt_captcha
@@ -108,8 +143,11 @@ def submit_login(driver, config: dict, mode: str, allow_manual_fallback: bool,
                 answer = captcha_prompt(image)
             else:
                 try:
-                    tesseract_command()
-                    answers = recognize_tesseract(image.screenshot_as_png)
+                    if mode == "paddleocr":
+                        answers = recognize_paddleocr(image.screenshot_as_png)
+                    else:
+                        tesseract_command()
+                        answers = recognize_tesseract(image.screenshot_as_png)
                 except RuntimeError as exc:
                     if attempt < MAX_CAPTCHA_ATTEMPTS or not allow_manual_fallback:
                         raise
@@ -118,15 +156,20 @@ def submit_login(driver, config: dict, mode: str, allow_manual_fallback: bool,
                 else:
                     failure_reason = "驗證碼辨識未一致"
                 answer = next((value for value in answers if value and answers.count(value) >= 2), "")
-                if not answer:
+                if answer and not re.fullmatch(r"[0-9]{4}", answer):
+                    reason = "自動辨識結果需要人工確認"
+                    if not allow_manual_fallback:
+                        raise RuntimeError(f"{reason}，未送出登入；可使用主視窗的「電子資源登入測試」手動確認")
+                    answer = captcha_prompt(image, f"{reason}，請依圖片輸入。")
+                elif not answer:
                     if attempt < MAX_CAPTCHA_ATTEMPTS:
                         print(f"驗證碼辨識未一致，重新取得圖片（{attempt}/{MAX_CAPTCHA_ATTEMPTS}）。", flush=True)
                         continue
                     if not allow_manual_fallback:
                         raise RuntimeError("驗證碼多次辨識未一致，未送出登入")
-                    answer = captcha_prompt(image, f"第 {attempt} 輪自動辨識未成功（{failure_reason}），請輸入圖中的 4 位數字。")
-            if not re.fullmatch(r"[0-9]{4}", answer):
-                raise RuntimeError("電子資源驗證碼需為 4 位半形數字，未送出登入")
+                    answer = captcha_prompt(image, f"第 {attempt} 輪自動辨識未成功（{failure_reason}），請輸入圖中的驗證碼。")
+            if not answer.strip():
+                raise RuntimeError("尚未輸入電子資源驗證碼，未送出登入")
             field.clear()
             field.send_keys(answer)
         buttons = form.find_elements(By.CSS_SELECTOR, "button[type='submit'], input[type='submit']")
@@ -154,9 +197,11 @@ def submit_login(driver, config: dict, mode: str, allow_manual_fallback: bool,
 def main() -> int:
     parser = argparse.ArgumentParser(description="檢查電子資源系統登入")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--captcha-mode", choices=("manual", "tesseract"))
+    parser.add_argument("--captcha-mode", choices=("manual", "tesseract", "paddleocr"))
     parser.add_argument("--headless", action="store_true")
-    parser.add_argument("--non-interactive", action="store_true")
+    interaction = parser.add_mutually_exclusive_group()
+    interaction.add_argument("--non-interactive", action="store_true")
+    interaction.add_argument("--captcha-dialog", action="store_true")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--report-json", type=Path)
     args = parser.parse_args()
@@ -171,7 +216,8 @@ def main() -> int:
         mode = resolve_captcha_mode(config, args.captcha_mode)
         driver = open_page(headless=args.headless, target_url=TARGET_URL)
         driver.set_page_load_timeout(args.timeout)
-        submit_login(driver, config, mode, not args.non_interactive)
+        submit_login(driver, config, mode, not args.non_interactive,
+                     captcha_prompt=prompt_captcha_dialog if args.captcha_dialog else None)
         result["url"] = driver.current_url
         result["success"] = True
     except Exception as exc:

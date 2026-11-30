@@ -477,7 +477,7 @@ class LineRunnerTests(unittest.TestCase):
         self.assertIn("失敗", message)
 
     def test_legacy_mode_uses_tesseract(self):
-        self.assertEqual(login_module.resolve_captcha_mode({"captcha": {"mode": "gemini"}}), "tesseract")
+        self.assertEqual(login_module.resolve_captcha_mode({}, "gemini"), "tesseract")
 
     def test_tesseract_disagreement_retries_five_captcha_images(self):
         class Image:

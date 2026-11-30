@@ -62,7 +62,7 @@ class Window:
         ttk.Label(actions, text="驗證碼").pack(side="left")
         self.captcha = tk.StringVar(value="自動辨識（失敗時手動輸入）")
         self.captcha_box = ttk.Combobox(actions, textvariable=self.captcha, state="readonly", width=27,
-                                        values=("自動辨識（失敗時手動輸入）", "手動輸入"))
+                                        values=("自動辨識（失敗時手動輸入）", "PaddleOCR", "Tesseract", "手動輸入"))
         self.captcha_box.pack(side="left", padx=(8, 18))
         self.start_button = ttk.Button(actions, text="登入並搜尋", command=self.start)
         self.start_button.pack(side="left")
@@ -116,7 +116,7 @@ class Window:
             control.configure(state="disabled")
         self.status.set("正在登入電子資源…")
         self.report = None
-        mode = "manual" if self.captcha.get() == "手動輸入" else "tesseract"
+        mode = {"手動輸入": "manual", "PaddleOCR": "paddleocr", "Tesseract": "tesseract"}.get(self.captcha.get())
         category = self.category.get()
 
         def job():

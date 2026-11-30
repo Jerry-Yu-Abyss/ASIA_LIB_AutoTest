@@ -152,16 +152,17 @@ def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
     return cases or normalize(name, None, code, fallback)
 
 def suite_command(suite: tuple[str, str, str], *, headless: bool = False, report: Path | None = None,
-                 seed: int | None = None, timeout: int = DEFAULT_TIMEOUT) -> list[str]:
+                 seed: int | None = None, timeout: int = DEFAULT_TIMEOUT, captcha_dialog: bool = False) -> list[str]:
     name, script, _ = suite
     module = f"{'電子資源' if name.startswith('電子資源') else '圖書館.檢測功能'}.{Path(script).stem}"
-    cmd = [sys.executable, "-u", "-m", module, "--non-interactive"]
+    cmd = [sys.executable, "-u", "-m", module,
+           "--captcha-dialog" if captcha_dialog and name == "電子資源登入" else "--non-interactive"]
     if report is not None:
         cmd += ["--report-json", str(report)]
     if headless:
         cmd.append("--headless")
     if name in ("網路書店推薦", "我的書房", "電子資源列表", "電子資源登入"):
-        cmd += ["--captcha-mode", "tesseract", "--timeout", str(timeout)]
+        cmd += ["--timeout", str(timeout)]
     if seed is not None and script in ("館藏查詢.py", "網路書店推薦.py"):
         cmd += ["--seed", str(seed)]
     return cmd

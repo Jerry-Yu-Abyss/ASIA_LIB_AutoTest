@@ -18,10 +18,10 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 if __package__:
-    from .本機驗證碼 import recognize_tesseract, tesseract_command
+    from .本機驗證碼 import recognize_paddleocr, recognize_tesseract, selected_model, tesseract_command
     from .網頁載入 import ConnectionTimeout, get_with_retries
 else:
-    from 本機驗證碼 import recognize_tesseract, tesseract_command
+    from 本機驗證碼 import recognize_paddleocr, recognize_tesseract, selected_model, tesseract_command
     from 網頁載入 import ConnectionTimeout, get_with_retries
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,11 +52,12 @@ def load_config(path: Path = DEFAULT_CONFIG) -> dict:
 
 def resolve_captcha_mode(config: dict, override: str | None = None) -> str:
     """舊設定的 gemini 模式直接轉成本機辨識，不再呼叫外部模型。"""
-    mode = override or config.get("captcha", {}).get("mode", "tesseract")
+    configured = config.get("captcha", {}).get("mode", "tesseract")
+    mode = override or (configured if configured == "manual" else selected_model(configured))
     if mode == "gemini":
         mode = "tesseract"
-    if mode not in ("manual", "tesseract"):
-        raise RuntimeError("captcha.mode 必須是 manual 或 tesseract")
+    if mode not in ("manual", "tesseract", "paddleocr"):
+        raise RuntimeError("captcha.mode 必須是 manual、tesseract 或 paddleocr")
     return mode
 
 
@@ -133,8 +134,8 @@ def refresh_captcha(driver, image, target_url: str, config: dict):
 def login(driver, target_url: str, config: dict, mode: str = "manual", allow_manual_fallback: bool = True,
           diagnostic: Callable[[dict, bytes | None], None] | None = None) -> None:
     """在既有 Selenium 瀏覽器登入，成功後回到 ``target_url``。"""
-    if mode not in ("manual", "tesseract"):
-        raise RuntimeError("captcha.mode 必須是 manual 或 tesseract")
+    if mode not in ("manual", "tesseract", "paddleocr"):
+        raise RuntimeError("captcha.mode 必須是 manual、tesseract 或 paddleocr")
     if mode == "manual" and not allow_manual_fallback:
         raise RuntimeError("無人值守模式不可使用手動驗證碼；請改用 Tesseract")
     parsed_target = urlparse(target_url)
@@ -146,21 +147,22 @@ def login(driver, target_url: str, config: dict, mode: str = "manual", allow_man
     image = open_login_form(driver, target_url, config)
     for attempt in range(1, MAX_CAPTCHA_ATTEMPTS + 1):
         answer_source = "manual"
-        png = image.screenshot_as_png if diagnostic or mode == "tesseract" else None
+        png = image.screenshot_as_png if diagnostic or mode != "manual" else None
         if diagnostic:
             diagnostic({"attempt": attempt, "stage": "image_ready"}, png)
-        if mode == "tesseract":
-            print(f"正在辨識驗證碼（Tesseract，第 {attempt}/{MAX_CAPTCHA_ATTEMPTS} 次）...", flush=True)
+        if mode != "manual":
+            model_name = "PaddleOCR" if mode == "paddleocr" else "Tesseract"
+            print(f"正在辨識驗證碼（{model_name}，第 {attempt}/{MAX_CAPTCHA_ATTEMPTS} 次）...", flush=True)
             try:
-                answers = recognize_tesseract(png)
+                answers = recognize_paddleocr(png) if mode == "paddleocr" else recognize_tesseract(png)
                 if diagnostic:
-                    diagnostic({"attempt": attempt, "stage": "recognition", "model": "Tesseract",
+                    diagnostic({"attempt": attempt, "stage": "recognition", "model": model_name,
                                 "answers": answers}, None)
                 answer = next((candidate for candidate in answers
                                if candidate and answers.count(candidate) >= 2), "")
                 if not answer:
-                    raise RuntimeError("Tesseract 三次辨識未能取得至少兩次一致的英數結果")
-                answer_source = "tesseract"
+                    raise RuntimeError(f"{model_name} 三次辨識未能取得至少兩次一致的英數結果")
+                answer_source = mode
             except RuntimeError as exc:
                 if diagnostic:
                     diagnostic({"attempt": attempt, "stage": "recognition_error", "reason": str(exc)}, None)
@@ -206,7 +208,7 @@ def login(driver, target_url: str, config: dict, mode: str = "manual", allow_man
                 stage, reason = "login_error", "網站顯示登入提示，未確認成功"
             if diagnostic:
                 diagnostic({"attempt": attempt, "stage": stage, "reason": reason}, None)
-            if stage == "rejected" and mode == "tesseract" and attempt < MAX_CAPTCHA_ATTEMPTS:
+            if stage == "rejected" and mode != "manual" and attempt < MAX_CAPTCHA_ATTEMPTS:
                 print("網站判定驗證碼錯誤；正在更換驗證碼重新登入。", flush=True)
                 image = open_login_form(driver, target_url, config)
                 continue

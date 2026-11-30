@@ -97,7 +97,7 @@ try {
     & $venvPython -m pip install -r $requirements
     Assert-LastCommandSucceeded '安裝套件'
 
-    & $venvPython -c 'import selenium, webdriver_manager, requests, lxml, openpyxl, PIL'
+    & $venvPython -c 'import selenium, webdriver_manager, requests, lxml, openpyxl, PIL, paddleocr, paddle'
     Assert-LastCommandSucceeded '檢查套件'
 
     @{ projectRoot = $projectRoot; machine = [Environment]::MachineName } |
@@ -149,7 +149,7 @@ foreach ($basePath in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
 if (-not (Get-Command tesseract -ErrorAction SilentlyContinue) -and
     @($tesseractPaths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }).Count -eq 0 -and
     -not ($env:TESSERACT_CMD -and (Test-Path -LiteralPath $env:TESSERACT_CMD -PathType Leaf))) {
-    Write-Warning '未找到 Tesseract；自動辨識驗證碼需要安裝 Tesseract。可執行 winget install --id UB-Mannheim.TesseractOCR --exact 安裝。'
+    Write-Warning '未找到 Tesseract；可在主視窗切換至 PaddleOCR，或執行 winget install --id UB-Mannheim.TesseractOCR --exact 安裝 Tesseract。'
 }
 
 Write-Host '環境安裝完成。可執行：'

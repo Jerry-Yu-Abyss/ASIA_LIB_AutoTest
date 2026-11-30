@@ -15,7 +15,7 @@ class ShelfTests(unittest.TestCase):
     def test_login_only_and_full_suite_use_the_same_login(self):
         for login_only, login_error in ((True, None), (False, None), (True, RuntimeError("登入失敗"))):
             with self.subTest(login_only=login_only, login_error=login_error):
-                argv = ["我的書房.py", "--non-interactive"] + (["--login-only"] if login_only else [])
+                argv = ["我的書房.py", "--non-interactive", "--captcha-mode", "tesseract"] + (["--login-only"] if login_only else [])
                 with patch.object(sys, "argv", argv), patch.object(shelf, "load_config", return_value={}), \
                      patch.object(shelf, "open_page") as open_page, \
                      patch.object(shelf, "login", side_effect=login_error) as login, \
@@ -44,7 +44,7 @@ class ShelfTests(unittest.TestCase):
             with patch.object(notify, "ROOT", root), patch.object(notify, "REPORT_DIR", root), redirect_stdout(StringIO()):
                 _, _, log = notify.run_suite(notify.SUITES[2], None, 180, 480, "test")
             output = log.read_text(encoding="utf-8")
-            self.assertIn("--captcha-mode tesseract", output)
+            self.assertNotIn("--captcha-mode", output)
             self.assertIn("--non-interactive", output)
 
     def test_clicks_shelf_link_and_confirms_logged_in_page(self):

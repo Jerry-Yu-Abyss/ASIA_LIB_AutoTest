@@ -16,10 +16,10 @@ DEFAULT_OUTPUT = ROOT / ".local" / "captcha_debug"
 def main() -> int:
     parser = argparse.ArgumentParser(description="排查測試帳號的登入驗證碼")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--captcha-mode", choices=("manual", "tesseract"))
+    parser.add_argument("--captcha-mode", choices=("manual", "tesseract", "paddleocr"))
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--allow-manual-fallback", action="store_true",
-                        help="Tesseract 五次失敗後，改由人工輸入最後一張驗證碼")
+                        help="自動辨識五次失敗後，改由人工輸入最後一張驗證碼")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):

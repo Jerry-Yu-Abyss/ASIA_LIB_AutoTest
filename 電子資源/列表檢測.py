@@ -488,7 +488,7 @@ def check_category(driver, category: str, data: dict, output: list[dict], path: 
 def main() -> int:
     parser = argparse.ArgumentParser(description="依序檢測四類電子資源各五筆對外連線")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--captcha-mode", choices=("manual", "tesseract"))
+    parser.add_argument("--captcha-mode", choices=("manual", "tesseract", "paddleocr"))
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--timeout", type=int, default=180)

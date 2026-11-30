@@ -111,7 +111,7 @@ def print_report(results: list[dict]) -> bool:
 def main() -> int:
     parser = argparse.ArgumentParser(description="登入後抽取中英文詞，檢查書目推薦按鈕載入；不送出推薦")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--captcha-mode", choices=("manual", "tesseract"))
+    parser.add_argument("--captcha-mode", choices=("manual", "tesseract", "paddleocr"))
     parser.add_argument("--seed", type=int)
     parser.add_argument("--headless", action="store_true")
     parser.add_argument("--non-interactive", action="store_true", help="驗證碼失敗時直接回報，不等待人工輸入")

@@ -28,7 +28,10 @@ class GuiCommandTests(unittest.TestCase):
                      patch.object(gui.threading, "Thread") as thread:
                     gui.TestWindow.start(window, login_platform=platform)
                 command, = thread.call_args.kwargs["args"]
-                self.assertEqual(command, [str(gui.PYTHON), "-u", "-m", "平台登入測試", platform])
+                expected = [str(gui.PYTHON), "-u", "-m", "平台登入測試", platform]
+                if platform == "電子資源":
+                    expected.append("--captcha-dialog")
+                self.assertEqual(command, expected)
                 self.assertEqual(window.login_platform, platform)
                 thread.return_value.start.assert_called_once()
 
@@ -44,6 +47,14 @@ class GuiCommandTests(unittest.TestCase):
                     if platform == "圖書館":
                         expected.append("--login-only")
                     execute.assert_called_once_with(expected, cwd=ROOT, check=False)
+
+    def test_electronic_login_button_enables_interactive_dialog_in_child(self):
+        with patch.object(platform_login.subprocess, "run") as execute:
+            platform_login.run("電子資源", headless=True, captcha_dialog=True)
+        command = execute.call_args.args[0]
+        self.assertIn("--captcha-dialog", command)
+        self.assertIn("--headless", command)
+        self.assertNotIn("--non-interactive", command)
 
     def test_single_suite_shows_browser_and_sends_line(self):
         command = gui.build_command("網路書店推薦", send_line=True, show_browser=True)

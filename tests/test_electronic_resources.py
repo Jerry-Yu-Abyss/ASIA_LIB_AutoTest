@@ -77,10 +77,10 @@ class ElectronicResourcesTests(unittest.TestCase):
                         prompt.assert_not_called()
                         button.click.assert_not_called()
 
-    def test_captcha_requires_four_ascii_digits_before_submission(self):
+    def test_login_accepts_nonempty_captcha_input(self):
         config = {"username": "example", "password": "example"}
         for mode in ("manual", "tesseract"):
-            for answer in ("0123", "123", "12345", "1A23", "１２３４"):
+            for answer in ("0123", "123", "12345", "1A23", "１２３４", "  "):
                 with self.subTest(mode=mode, answer=answer):
                     form, field, button = Mock(), Mock(), Mock()
                     form.find_elements.return_value = [button]
@@ -90,15 +90,39 @@ class ElectronicResourcesTests(unittest.TestCase):
                          patch.object(erm, "recognize_tesseract", return_value=[answer] * 3), \
                          patch.object(erm, "WebDriverWait"):
                         prompt = Mock(return_value=answer)
-                        if answer == "0123":
+                        if answer.strip():
                             erm.submit_login(Mock(), config, mode, True, prompt)
-                            field.send_keys.assert_called_once_with("0123")
+                            field.send_keys.assert_called_once_with(answer)
                             button.click.assert_called_once()
                         else:
-                            with self.assertRaisesRegex(RuntimeError, "4 位半形數字"):
+                            with self.assertRaisesRegex(RuntimeError, "尚未輸入"):
                                 erm.submit_login(Mock(), config, mode, True, prompt)
                             field.send_keys.assert_not_called()
                             button.click.assert_not_called()
+
+    def test_invalid_ocr_consensus_can_be_corrected_only_in_interactive_mode(self):
+        for interactive in (True, False):
+            with self.subTest(interactive=interactive):
+                form, field, image, button = Mock(), Mock(), Mock(), Mock()
+                form.find_elements.return_value = [button]
+                prompt = Mock(return_value="0123")
+                with patch.object(erm, "login_form", return_value=(form, Mock(), Mock())), \
+                     patch.object(erm, "captcha_controls", return_value=(field, image)), \
+                     patch.object(erm, "tesseract_command"), patch.object(erm, "WebDriverWait"), \
+                     patch.object(erm, "recognize_tesseract", return_value=["1A23"] * 3):
+                    config = {"username": "example", "password": "example"}
+                    if interactive:
+                        erm.submit_login(Mock(), config, "tesseract", True, prompt)
+                        prompt.assert_called_once()
+                        self.assertIs(prompt.call_args.args[0], image)
+                        field.send_keys.assert_called_once_with("0123")
+                        button.click.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "自動辨識結果"):
+                            erm.submit_login(Mock(), config, "tesseract", False, prompt)
+                        prompt.assert_not_called()
+                        field.send_keys.assert_not_called()
+                        button.click.assert_not_called()
 
     def test_report_and_url_use_electronic_resource_suite(self):
         suite = notify.SUITES[-1]
