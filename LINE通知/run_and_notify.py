@@ -235,20 +235,25 @@ def detail_message(title: str, cases: list[dict]) -> str:
     grouped = {}
     for case in cases:
         grouped.setdefault(case["suite"], []).append(case)
+    suite_labels = {suite: chr(ord("A") + index) for index, suite in enumerate(grouped)}
     cases = [case for group in grouped.values() for case in group]
     current_suite = None
+    position_in_suite = 0
     for index, case in enumerate(cases):
         if case["suite"] != current_suite:
             current_suite = case["suite"]
+            position_in_suite = 0
             mark = "✅" if case.get("passed", True) else "❌"
-            heading = f"{mark}【{line_text(current_suite)}】{len(grouped[current_suite])} 筆"
+            heading = f"{suite_labels[current_suite]} {mark}【{line_text(current_suite)}】{len(grouped[current_suite])} 筆"
         else:
             heading = ""
+        position_in_suite += 1
         if current_suite == "電子資源列表" and "category" in case:
             entry = [line_text(case["category"]),
                      f"第 {line_text(case['position'])} 筆 {line_text(case['resource_name']) or '未取得名稱'}"]
         else:
             entry = [line_text(case["name"])]
+        entry[0] = f"{suite_labels[current_suite]}-{position_in_suite} {entry[0]}"
         if case.get("books"):
             for book in case["books"]:
                 book_name = line_text(book.get("name") or "未取得")
