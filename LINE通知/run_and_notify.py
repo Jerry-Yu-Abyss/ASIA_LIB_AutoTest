@@ -53,8 +53,7 @@ def load_line_config(path: Path = LINE_CONFIG, *, broadcast: bool = False) -> tu
     return token.strip(), None if broadcast else user_id.strip()
 
 def send_line_messages(token: str, user_id: str | None, messages: list[str], *, broadcast: bool = False) -> None:
-    messages = [EMOJI_PATTERN.sub("", message) for message in messages]
-    if not 1 <= len(messages) <= 5 or any(len(m) > LIMIT for m in messages):
+    if not 1 <= len(messages) <= 5 or any(message_length(m) > LIMIT for m in messages):
         raise RuntimeError("LINE 訊息超過筆數或長度限制")
     body = {"messages": [{"type": "text", "text": m} for m in messages]}
     if not broadcast:
@@ -85,8 +84,12 @@ def short(value: object, limit: int = 90) -> str:
     return value[:limit] + ("…" if len(value) > limit else "")
 
 def line_text(value: object) -> str:
-    """避免網站回傳的欄位把網址夾帶進 LINE 文字。"""
-    return re.sub(r"https?://\S+", "（網址已省略）", str(value or ""))
+    """清理網站欄位；回報本身的編號與狀態圖示保留。"""
+    return EMOJI_PATTERN.sub("", re.sub(r"https?://\S+", "（網址已省略）", str(value if value is not None else "")))
+
+
+def message_length(message: str) -> int:
+    return len(message.encode("utf-16-le")) // 2
 
 def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
     if not isinstance(data, list) or not data:
@@ -126,6 +129,11 @@ def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
             reason, books, passed = item.get("reason", ""), [], bool(item.get("success"))
         case = {"suite": name, "name": short(label, 65), "passed": passed,
                 "reason": short(reason, 120), "url": safe_url(item.get("url"), fallback)}
+        if name == "電子資源列表":
+            case.update(category=short(item.get("category"), 30), position=item.get("position", "?"),
+                        resource_name=short(item.get("name"), 65))
+            if passed and item.get("status"):
+                case["reason"] = short(item["status"], 120)
         if name in ("館藏查詢", "網路書店推薦"):
             case["books"] = []
             for position in (1, 5, 10):
@@ -223,36 +231,41 @@ def detail_message(title: str, cases: list[dict]) -> str:
     if not cases:
         return title + "\n\n無"
     lines = [title]
-    suite_counts = {}
+    grouped = {}
     for case in cases:
-        suite_counts[case["suite"]] = suite_counts.get(case["suite"], 0) + 1
+        grouped.setdefault(case["suite"], []).append(case)
+    cases = [case for group in grouped.values() for case in group]
     current_suite = None
-    position_in_suite = 0
     for index, case in enumerate(cases):
         if case["suite"] != current_suite:
             current_suite = case["suite"]
-            position_in_suite = 0
-            heading = f"【{line_text(current_suite)}】{suite_counts[current_suite]} 筆"
+            mark = "✅" if case.get("passed", True) else "❌"
+            heading = f"{mark}【{line_text(current_suite)}】{len(grouped[current_suite])} 筆"
         else:
             heading = ""
-        position_in_suite += 1
-        entry = [f"{position_in_suite}. {line_text(case['name'])}"]
-        if case["reason"]:
-            label = "連線註解" if case["suite"] == "電子資源列表" else "原因"
-            entry.append(f"{label}：{line_text(case['reason'])}")
+        if current_suite == "電子資源列表" and "category" in case:
+            entry = [line_text(case["category"]),
+                     f"第 {line_text(case['position'])} 筆 {line_text(case['resource_name']) or '未取得名稱'}"]
+        else:
+            entry = [line_text(case["name"])]
         if case.get("books"):
             for book in case["books"]:
                 book_name = line_text(book.get("name") or "未取得")
                 if case["suite"] == "館藏查詢":
                     failed_book = not book.get("opened")
                 else:
-                    failed_book = not book.get("loaded") or bool(book["reason"])
-                mark = "未通過" if failed_book else "通過"
-                entry.append(f"  [{mark}] 第 {book['position']} 筆｜書名：{book_name}")
-                if book["reason"]:
-                    entry.append(f"    原因：{line_text(book['reason'])}")
+                    failed_book = not book.get("loaded") or bool(book.get("reason"))
+                if case.get("passed") is False and not failed_book:
+                    continue
+                mark = "" if failed_book else "[通過] "
+                entry.append(f"{mark}第 {book['position']} 筆｜書名：{book_name}")
+                if book.get("reason") and book["reason"] not in case["reason"]:
+                    entry.append(f"原因：{line_text(book['reason'])}")
+        if case["reason"]:
+            label = "連線註解" if current_suite == "電子資源列表" else "原因"
+            entry.append(f"{label}：{line_text(case['reason'])}")
         addition = ([heading] if heading else []) + ["\n".join(entry)]
-        if len("\n\n".join(lines + addition)) + 80 > LIMIT:
+        if message_length("\n\n".join(lines + addition)) + 80 > LIMIT:
             lines.append(f"另有 {len(cases)-index} 筆超過 LINE 字數上限；完整資料見本機 .local/reports 的 JSON 報告。")
             break
         lines.extend(addition)
@@ -262,21 +275,20 @@ def build_messages(runs: list[dict], when: datetime) -> list[str]:
     cases = [case for run in runs for case in run["cases"]]
     failed = [case for case in cases if not case["passed"]]
     passed = [case for case in cases if case["passed"]]
-    passed_count = len(passed)
     new_book_passed = [case for case in passed if case["suite"] == "新書輪播"]
     if new_book_passed:
         passed = [case for case in passed if case["suite"] != "新書輪播"]
-        passed.append({"suite": "新書輪播", "name": f"{len(new_book_passed)} 筆封面正常（逐筆資料見本機 JSON）",
+        passed.append({"suite": "新書輪播", "name": f"{len(new_book_passed)} 筆封面正常",
                        "passed": True, "reason": "", "url": next(s[2] for s in SUITES if s[0] == "新書輪播")})
     failed_suites = [run["name"] for run in runs if run["code"] != 0 or any(not c["passed"] for c in run["cases"])]
     summary = "\n".join([
-        "圖書館｜(1/3)測試摘要",
+        "1️⃣ 圖書館｜測試摘要",
         f"時間：{when.astimezone(TAIPEI_TIMEZONE).strftime('%Y-%m-%d %H:%M')} 台北標準時間",
         f"整體：{len(runs)-len(failed_suites)}/{len(runs)} 項通過",
         "未通過：" + (", ".join(failed_suites) if failed_suites else "無"),
     ])
-    return [summary, detail_message(f"未通過明細（2/3）｜{len(failed)} 筆", failed),
-            detail_message(f"通過明細（3/3）｜{passed_count} 筆", passed)]
+    return [summary, detail_message(f"2️⃣ 未通過明細｜{len({c['suite'] for c in failed})} 項", failed),
+            detail_message(f"3️⃣ 通過明細｜{len({c['suite'] for c in passed})} 項", passed)]
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):

@@ -135,7 +135,7 @@ class LineRunnerTests(unittest.TestCase):
         self.assertTrue(config.call_args.kwargs["broadcast"])
         self.assertTrue(send.call_args.kwargs["broadcast"])
 
-    def test_line_messages_remove_emoji_from_book_data(self):
+    def test_line_messages_preserve_report_icons_and_clean_book_data(self):
         class Response:
             status = 200
 
@@ -146,9 +146,11 @@ class LineRunnerTests(unittest.TestCase):
                 return False
 
         with patch.object(notify, "urlopen", return_value=Response()) as call:
-            notify.send_line_messages("secret", USER_ID, ["新書📚 通過✅｜書名🙂"])
+            notify.send_line_messages("secret", USER_ID,
+                                      ["1️⃣ 摘要", "2️⃣ ❌ 未通過", "3️⃣ ✅ " + notify.line_text("新書📚｜書名🙂")])
         payload = json.loads(call.call_args.args[0].data)
-        self.assertEqual(payload["messages"][0]["text"], "新書 通過｜書名")
+        self.assertEqual([item["text"] for item in payload["messages"]],
+                         ["1️⃣ 摘要", "2️⃣ ❌ 未通過", "3️⃣ ✅ 新書｜書名"])
 
     def test_all_tests_show_browser_by_default(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -351,7 +353,7 @@ class LineRunnerTests(unittest.TestCase):
                  "name": "檢測", "passed": True, "reason": "", "url": suite[2]}]}
                 for suite in notify.SUITES]
         summary = notify.build_messages(runs, datetime(2026, 11, 9, 8, 36, tzinfo=timezone.utc))[0]
-        self.assertEqual(summary, "圖書館｜(1/3)測試摘要\n時間：2026-11-09 16:36 台北標準時間\n"
+        self.assertEqual(summary, "1️⃣ 圖書館｜測試摘要\n時間：2026-11-09 16:36 台北標準時間\n"
                                   "整體：6/6 項通過\n未通過：無")
 
     def test_opened_book_passes_and_omits_legacy_classification(self):
@@ -389,12 +391,74 @@ class LineRunnerTests(unittest.TestCase):
             self.assertTrue(catalog_module.print_report(results))
 
     def test_open_failure_reason_remains_in_detail(self):
-        case = {"suite": "館藏查詢", "name": "中文 科技", "reason": "第 5 筆：載入逾時",
+        case = {"suite": "館藏查詢", "name": "中文 科技", "passed": False, "reason": "第 5 筆：載入逾時",
                 "books": [{"position": 1, "name": "台灣史", "opened": True, "reason": ""},
-                          {"position": 5, "name": "世界史", "opened": False, "reason": ""}]}
+                          {"position": 5, "name": "世界史", "opened": False, "reason": "伺服器錯誤"}]}
         message = notify.detail_message("未通過", [case])
         self.assertIn("原因：第 5 筆：載入逾時", message)
-        self.assertIn("[未通過] 第 5 筆", message)
+        self.assertIn("原因：伺服器錯誤", message)
+        self.assertIn("❌【館藏查詢】1 筆", message)
+        self.assertIn("第 5 筆｜書名：世界史", message)
+        self.assertNotIn("台灣史", message)
+
+    def test_report_matches_example_suite_counts_and_layout(self):
+        from datetime import datetime, timezone
+
+        catalog = notify.normalize("館藏查詢", [
+            {"language": language, "word": word,
+             "books": {str(p): {"name": f"書{p}", "opened": True} for p in (1, 5, 10)}}
+            for language, word in (("中文", "管理"), ("英文", "history"))
+        ], 0, notify.SUITES[0][2])
+        bookstore = notify.normalize("網路書店推薦", [
+            {"language": "中文", "word": "教育", "books": [
+                {"position": p, "name": f"教育書{p}", "loaded": True} for p in (1, 5, 10)]},
+            {"language": "英文", "word": "health", "books": [
+                {"position": p, "name": f"Health {p}", "loaded": p != 1,
+                 "reason": "書目視窗未在時間內載入" if p == 1 else ""} for p in (1, 5, 10)]},
+        ], 1, notify.SUITES[1][2])
+        resources = notify.normalize("電子資源列表", [
+            {"category": "資料庫", "position": p, "name": f"ProQuest {p}",
+             "success": True, "status": "HTTP 200", "connection_note": "連線成功。"}
+            for p in range(41, 46)
+        ] + [
+            {"category": category, "position": 11 if category != "網路資源" else 1,
+             "name": "清單或進度檢查", "success": False, "reason": "無法點擊導覽列"}
+            for category in ("電子期刊", "電子書", "網路資源")
+        ], 1, notify.SUITES[4][2])
+        shelf = notify.normalize("我的書房", [{"success": True}], 0, notify.SUITES[2][2])
+        covers = notify.normalize("新書輪播", [{"name": f"新書{p}", "success": True}
+                                           for p in range(110)], 0, notify.SUITES[3][2])
+        login_cases = notify.normalize("電子資源登入", [{"success": False, "reason": "未能確認成功"}],
+                                       1, notify.SUITES[5][2])
+        runs = [{"name": suite[0], "code": code, "cases": cases}
+                for suite, code, cases in zip(notify.SUITES, (0, 1, 0, 0, 1, 1),
+                                              (catalog, bookstore, shelf, covers, resources, login_cases))]
+        summary, failed, passed = notify.build_messages(runs, datetime(2026, 11, 30, 7, 5, tzinfo=timezone.utc))
+        self.assertEqual(summary, "1️⃣ 圖書館｜測試摘要\n時間：2026-11-30 15:05 台北標準時間\n"
+                                  "整體：3/6 項通過\n未通過：網路書店推薦, 電子資源列表, 電子資源登入")
+        self.assertTrue(failed.startswith("2️⃣ 未通過明細｜3 項\n\n❌【網路書店推薦】1 筆"))
+        self.assertIn("英文 health\n第 1 筆｜書名：Health 1\n原因：", failed)
+        self.assertNotIn("Health 5", failed)
+        self.assertIn("❌【電子資源列表】3 筆\n\n電子期刊\n第 11 筆 清單或進度檢查\n連線註解：", failed)
+        self.assertIn("❌【電子資源登入】1 筆\n\n電子資源登入\n原因：未能確認成功", failed)
+        self.assertTrue(passed.startswith("3️⃣ 通過明細｜5 項\n\n✅【館藏查詢】2 筆"))
+        self.assertIn("中文 管理\n[通過] 第 1 筆｜書名：書1", passed)
+        self.assertIn("✅【電子資源列表】5 筆\n\n資料庫\n第 41 筆 ProQuest 41\n連線註解：HTTP 200", passed)
+        self.assertTrue(passed.endswith("✅【新書輪播】1 筆\n\n110 筆封面正常"))
+        self.assertNotIn("1. ", passed)
+        self.assertNotIn("（2/3）", failed)
+
+    def test_report_limits_include_emoji_and_explain_omitted_cases(self):
+        cases = [{"suite": "館藏查詢", "name": "書" * 100, "passed": True, "reason": ""}
+                 for _ in range(100)]
+        message = notify.detail_message("3️⃣ 通過明細｜1 項", cases)
+        self.assertLessEqual(notify.message_length(message), notify.LIMIT)
+        self.assertIn("超過 LINE 字數上限", message)
+        self.assertIn("JSON 報告", message)
+        with patch.object(notify, "urlopen") as send:
+            with self.assertRaisesRegex(RuntimeError, "長度限制"):
+                notify.send_line_messages("secret", USER_ID, ["😀" * (notify.LIMIT // 2 + 1)])
+        send.assert_not_called()
 
     def test_failed_case_does_not_include_url(self):
         cases = notify.normalize("新書輪播", [{"section": "新書", "name": "A", "success": False,

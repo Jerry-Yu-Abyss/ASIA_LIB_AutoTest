@@ -314,7 +314,7 @@ class ResourceProgressTests(unittest.TestCase):
         ], 1, fallback)
         self.assertEqual([item["passed"] for item in cases], [True, False])
         self.assertIn("第 61 筆", cases[0]["name"])
-        self.assertIn("連線註解：可連線（HTTP 200）：連線成功", notify.detail_message("通過", cases[:1]))
+        self.assertIn("資料庫\n第 61 筆 A\n連線註解：HTTP 200", notify.detail_message("通過", cases[:1]))
         self.assertIn("連線註解：資源不存在（HTTP 404）：平台已回應，但目的頁不存在", notify.detail_message("失敗", cases[1:]))
 
 
