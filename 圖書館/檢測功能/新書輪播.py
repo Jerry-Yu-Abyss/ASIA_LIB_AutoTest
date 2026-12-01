@@ -5,7 +5,7 @@
 
 """
 爬蟲目標：https://aulib.asia.edu.tw/webpac/search.cfm
-需求套件：pip install selenium webdriver-manager
+需求套件：pip install selenium requests lxml
 """
 
 import argparse
@@ -17,13 +17,11 @@ import requests
 from lxml import html
 from lxml.etree import ParserError
 from selenium import webdriver
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import WebDriverException
-from webdriver_manager.chrome import ChromeDriverManager
 
 from 圖書館.調用子程式.網頁載入 import ConnectionTimeout, get_with_retries
 
@@ -62,8 +60,8 @@ def open_page(headless: bool = False) -> webdriver.Chrome:
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     )
-    service = Service(ChromeDriverManager().install())
-    driver = webdriver.Chrome(service=service, options=options)
+    # 由 Selenium Manager 管理驅動，避免 .wdm 殘留鎖阻塞後續檢測。
+    driver = webdriver.Chrome(options=options)
     driver.execute_script(
         "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
     )

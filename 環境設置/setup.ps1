@@ -97,7 +97,7 @@ try {
     & $venvPython -m pip install -r $requirements
     Assert-LastCommandSucceeded '安裝套件'
 
-    & $venvPython -c 'import selenium, webdriver_manager, requests, lxml, openpyxl, PIL, paddleocr, paddle'
+    & $venvPython -c 'import selenium, requests, lxml, openpyxl, PIL, paddleocr, paddle'
     Assert-LastCommandSucceeded '檢查套件'
 
     @{ projectRoot = $projectRoot; machine = [Environment]::MachineName } |

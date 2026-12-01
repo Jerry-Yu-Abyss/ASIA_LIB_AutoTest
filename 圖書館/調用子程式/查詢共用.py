@@ -5,11 +5,9 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from selenium import webdriver
 from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
-from webdriver_manager.chrome import ChromeDriverManager
 
 if __package__:
     from .網頁載入 import ConnectionTimeout, get_with_retries
@@ -69,7 +67,8 @@ def open_page(headless: bool = False, target_url: str = TARGET_URL,
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     )
-    driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+    # 由 Selenium Manager 管理驅動，避免 .wdm 殘留鎖阻塞後續檢測。
+    driver = webdriver.Chrome(options=options)
     if capture_network:
         try:
             driver.execute_cdp_cmd("Network.enable", {})

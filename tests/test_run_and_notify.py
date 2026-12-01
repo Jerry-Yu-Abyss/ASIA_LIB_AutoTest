@@ -272,8 +272,7 @@ class LineRunnerTests(unittest.TestCase):
                 self.closed = True
 
         driver = Driver()
-        with patch.object(search_module.ChromeDriverManager, "install", return_value="driver"), \
-             patch.object(search_module.webdriver, "Chrome", return_value=driver), \
+        with patch.object(search_module.webdriver, "Chrome", return_value=driver), \
              patch.object(loading_module.time, "sleep"), \
              redirect_stdout(StringIO()):
             with self.assertRaisesRegex(RuntimeError, "圖書館網站連線逾時"):

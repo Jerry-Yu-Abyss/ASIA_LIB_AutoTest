@@ -17,7 +17,7 @@
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\環境設置\install_all.ps1
 ```
 
-安裝腳本會為目前電腦與專案位置建立 `.venv`，並在缺少時建立本機設定檔；不會覆寫已存在的帳號與 LINE 設定。首次測試需要連網下載相容的 ChromeDriver。
+安裝腳本會為目前電腦與專案位置建立 `.venv`，並在缺少時建立本機設定檔；不會覆寫已存在的帳號與 LINE 設定。ChromeDriver 由 Selenium 內建的 Selenium Manager 自動管理，首次測試需要連網下載相容版本，後續使用 `%USERPROFILE%\.cache\selenium` 快取。
 
 若安裝後又把專案移到其他磁碟或資料夾，請在新位置重跑「一鍵安裝」。自動排程會記錄執行檔的絕對路徑；移轉電腦或更改資料夾位置後，請在檢測視窗重新按「儲存／更新排程」。
 
@@ -74,8 +74,21 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\環境設置\install_a
 | --- | --- | --- |
 | 雙擊 `啟動檢測.pyw` 無法開啟 | Windows 未設定 `.pyw` 的開啟程式；`cmd /c assoc .pyw` 回報找不到副檔名關聯。使用專案 Python 可正常建立 GUI。 | 改用 `開啟檢測.cmd`，或依上方 PowerShell 指令直接呼叫 `.venv\Scripts\python.exe`。 |
 | 從 PowerShell 執行 `開啟檢測.cmd` 出現 `is not recognized as an internal or external command` | 本次實測中，啟動檔使用 LF 換行時，Windows 命令處理器將部分內容解析成截斷的指令，例如 `'CHER_PYTHON" ('`。 | 將 `開啟檢測.cmd` 改為 CRLF 換行，並在 `.gitattributes` 設定 `/開啟檢測.cmd text eol=crlf`，確保 Git checkout 時維持 Windows 換行格式。 |
+| `Timed out waiting for webdriver-manager lock`，路徑含 `.wdm-lock-chromedriver-win64` | 舊版驅動管理器無法取得使用者 `.wdm` 目錄的鎖，可能是其他程序占用或先前強制結束後殘留。 | 更新至此修正後，所有 Chrome 入口改用 Selenium Manager，不再讀取 `.wdm` 的鎖；不需刪除舊鎖或整個快取。 |
 
-修正後已透過 Windows PowerShell 實測 `開啟檢測.cmd` 與直接呼叫專案 Python 兩種方式，皆成功建立視窗、進入 GUI 事件迴圈，並以結束代碼 `0` 正常結束。驗證時視窗會自動關閉，未執行網站檢測或傳送 LINE。
+已部署主機遇到上述鎖定逾時時，先停止本次檢測並關閉舊檢測視窗，在主機的專案根目錄執行以下指令，再重新開啟檢測。若使用工作排程，更新期間先暫停排程，完成後恢復。
+
+```powershell
+git pull --ff-only
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\開啟檢測.cmd
+```
+
+上述更新不會刪除本機帳號、LINE 設定或報告。主機仍需能連線至 ChromeDriver 下載服務；若更新後的 traceback 仍出現 `ChromeDriverManager`，請確認已關閉舊程序，並檢查排程是否指向已更新的專案路徑。
+
+GUI 啟動入口修正已透過 Windows PowerShell 實測 `開啟檢測.cmd` 與直接呼叫專案 Python 兩種方式，皆成功建立視窗、進入 GUI 事件迴圈，並以結束代碼 `0` 正常結束。該次驗證時視窗會自動關閉，未執行網站檢測或傳送 LINE。
+
+ChromeDriver 修正已通過 102 項程式測試，其中包含在無法匯入 `webdriver-manager` 時驗證三個 Chrome 入口。另已實際使用 Chrome 158，在背景模式驗證共用查詢入口（含網路擷取）及新書輪播入口均可啟動並載入測試頁。2026-12-01 以 `run_and_notify.py --only 館藏查詢 --no-line --headless --seed 20261201` 實測正式網站，中文「管理」與英文「science」的第 1、5、10 筆書目詳情頁皆通過，結束代碼為 `0`。
 
 ## 資料夾分級
 

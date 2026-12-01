@@ -190,11 +190,9 @@ def collect_live_books() -> tuple[list[Book], dict[str, tuple[list[str], str]]]:
     from selenium import webdriver
     from selenium.common.exceptions import NoSuchElementException, NoSuchWindowException, UnexpectedAlertPresentException
     from selenium.webdriver.common.by import By
-    from selenium.webdriver.chrome.service import Service
     from selenium.webdriver.support.ui import WebDriverWait
-    from webdriver_manager.chrome import ChromeDriverManager
 
-    driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()))
+    driver = webdriver.Chrome()
     try:
         driver.get(LOGIN_URL)
         login = WebDriverWait(driver, 20).until(
