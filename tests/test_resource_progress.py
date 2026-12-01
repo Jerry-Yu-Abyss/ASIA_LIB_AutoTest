@@ -314,8 +314,22 @@ class ResourceProgressTests(unittest.TestCase):
         ], 1, fallback)
         self.assertEqual([item["passed"] for item in cases], [True, False])
         self.assertIn("第 61 筆", cases[0]["name"])
-        self.assertIn("資料庫\n第 61 筆 A\n連線註解：HTTP 200", notify.detail_message("通過", cases[:1]))
-        self.assertIn("連線註解：資源不存在（HTTP 404）：平台已回應，但目的頁不存在", notify.detail_message("失敗", cases[1:]))
+        self.assertIn("資料庫\n第 61 筆 A\n連線註解：HTTP 200 (連線成功)", notify.detail_message("通過", cases[:1]))
+        self.assertIn("連線註解：HTTP 404 (目的頁不存在)", notify.detail_message("失敗", cases[1:]))
+        for status, note, expected in (
+            ("HTTP 403", "", "HTTP 403 (拒絕存取)"),
+            ("HTTP 503", "", "HTTP 503 (服務暫時無法使用)"),
+            ("平台連線逾時", "", "平台連線逾時 (等待平台回應逾時)"),
+            ("瀏覽器連線錯誤：ERR_CONNECTION_REFUSED", "", "瀏覽器連線錯誤：ERR_CONNECTION_REFUSED (目的伺服器拒絕連線)"),
+            ("HTTP 200", "重新導向至登入頁", "HTTP 200 (重新導向至登入頁)"),
+            ("HTTP 200", "連線成功。", "HTTP 200 (頁面未正常開啟)"),
+            ("未檢查", "找不到資源入口", "未檢查 (找不到資源入口)"),
+        ):
+            with self.subTest(status=status, note=note):
+                failed = notify.normalize("電子資源列表", [{"category": "資料庫", "position": 1,
+                    "success": False, "status": status, "connection_note": note}], 1, fallback)
+                self.assertFalse(failed[0]["passed"])
+                self.assertIn(f"連線註解：{expected}", notify.detail_message("失敗", failed))
 
 
 if __name__ == "__main__":

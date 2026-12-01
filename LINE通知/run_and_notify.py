@@ -94,6 +94,33 @@ def line_text(value: object) -> str:
 def message_length(message: str) -> int:
     return len(message.encode("utf-16-le")) // 2
 
+
+def connection_comment(item: dict) -> str:
+    """以狀態加簡短註解呈現結果，不改變原檢測判定。"""
+    status = short(item.get("status") or "未取得狀態", 80)
+    if item.get("success"):
+        return f"{status} (連線成功)" if status.startswith("HTTP ") else "HTTP 狀態未取得 (頁面已載入)"
+    descriptions = {
+        "HTTP 401": "需要登入或身分驗證", "HTTP 403": "拒絕存取", "HTTP 404": "目的頁不存在",
+        "HTTP 408": "請求逾時", "HTTP 429": "請求過於頻繁", "HTTP 500": "伺服器內部錯誤",
+        "HTTP 502": "閘道錯誤", "HTTP 503": "服務暫時無法使用", "HTTP 504": "閘道連線逾時",
+        "平台連線逾時": "等待平台回應逾時", "點擊平台連結後未開啟頁面": "未開啟目的頁",
+        "連線後仍停留館內網站": "未連至資源平台", "重新導向至登入頁": "需要登入",
+        "目的頁沒有可讀內容": "無法確認頁面內容",
+    }
+    note = descriptions.get(status)
+    if note is None:
+        network_errors = {"ERR_CONNECTION_REFUSED": "目的伺服器拒絕連線",
+                          "ERR_CONNECTION_TIMED_OUT": "連線逾時", "ERR_TIMED_OUT": "連線逾時",
+                          "ERR_NAME_NOT_RESOLVED": "無法解析網站位址", "ERR_CERT_": "網站憑證驗證失敗"}
+        note = next((description for error, description in network_errors.items() if error in status), None)
+    if note is None:
+        note = item.get("connection_note") or item.get("reason") or item.get("connection_state")
+        if not note or note == status or str(note).strip().rstrip("。") in ("連線成功", "可連線"):
+            note = "頁面未正常開啟" if status == "HTTP 200" else "平台未能正常開啟"
+    return f"{status} ({short(note, 90).rstrip('。')})"
+
+
 def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
     if not isinstance(data, list) or not data:
         return [{"suite": name, "name": "執行或資料擷取", "passed": False,
@@ -123,10 +150,7 @@ def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
         elif name == "電子資源列表":
             label = f"{item.get('category', '')} 第 {item.get('position', '?')} 筆 {item.get('name', '')}"
             passed = bool(item.get("success"))
-            note = item.get("connection_note")
-            state = item.get("connection_state") or ("可連線" if passed else "連線失敗")
-            reason, books = (f"{state}（{item.get('status', '未取得狀態')}）：{note}" if note else
-                             item.get("reason") or f"連線：{item.get('status', '未取得狀態')}"), []
+            reason, books = connection_comment(item), []
         else:
             label = f"{item.get('section', '')} {item.get('name', '未知書名')}"
             reason, books, passed = item.get("reason", ""), [], bool(item.get("success"))
@@ -135,8 +159,6 @@ def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
         if name == "電子資源列表":
             case.update(category=short(item.get("category"), 30), position=item.get("position", "?"),
                         resource_name=short(item.get("name"), 65))
-            if passed and item.get("status"):
-                case["reason"] = short(item["status"], 120)
         if name in ("館藏查詢", "網路書店推薦"):
             case["books"] = []
             for position in (1, 5, 10):
@@ -238,7 +260,7 @@ def detail_message(title: str, cases: list[dict]) -> str:
     grouped = {}
     for case in cases:
         grouped.setdefault(case["suite"], []).append(case)
-    suite_labels = {suite: chr(ord("A") + index) for index, suite in enumerate(grouped)}
+    suite_labels = {suite: str(index + 1) for index, suite in enumerate(grouped)}
     cases = [case for group in grouped.values() for case in group]
     current_suite = None
     position_in_suite = 0
@@ -296,14 +318,14 @@ def build_messages(runs: list[dict], when: datetime) -> list[str]:
     suite_passed = [run["code"] == 0 and bool(run["cases"]) and all(c["passed"] for c in run["cases"])
                     for run in runs]
     summary = "\n".join([
-        "1️⃣ 圖書館｜測試摘要",
+        "一 圖書館 | 測試摘要",
         f"時間：{when.astimezone(TAIPEI_TIMEZONE).strftime('%Y-%m-%d %H:%M')}",
         f"整體：{sum(suite_passed)}/{len(runs)} 項通過",
         *(f"{SUITE_REPORT_LABELS[run['name']][0]} {SUITE_REPORT_LABELS[run['name']][1]}{'✅' if passed else '❌'}"
           for run, passed in zip(runs, suite_passed)),
     ])
-    return [summary, detail_message(f"2️⃣ 未通過明細｜{len({c['suite'] for c in failed})} 項", failed),
-            detail_message(f"3️⃣ 通過明細｜{len({c['suite'] for c in passed})} 項", passed)]
+    return [summary, detail_message("二 未通過明細", failed),
+            detail_message("三 通過明細", passed)]
 
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):

@@ -148,10 +148,10 @@ class LineRunnerTests(unittest.TestCase):
 
         with patch.object(notify, "urlopen", return_value=Response()) as call:
             notify.send_line_messages("secret", USER_ID,
-                                      ["1️⃣ 摘要", "2️⃣ ❌ 未通過", "3️⃣ ✅ " + notify.line_text("新書📚｜書名🙂")])
+                                      ["一 摘要", "二 ❌ 未通過", "三 ✅ " + notify.line_text("新書📚｜書名🙂")])
         payload = json.loads(call.call_args.args[0].data)
         self.assertEqual([item["text"] for item in payload["messages"]],
-                         ["1️⃣ 摘要", "2️⃣ ❌ 未通過", "3️⃣ ✅ 新書｜書名"])
+                         ["一 摘要", "二 ❌ 未通過", "三 ✅ 新書｜書名"])
 
     def test_all_tests_show_browser_by_default(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -357,7 +357,7 @@ class LineRunnerTests(unittest.TestCase):
         runs.append({"name": "電子資源登入", "code": 1, "cases": [{"suite": "電子資源登入",
                      "name": "登入診斷", "passed": False, "reason": "未能確認成功"}]})
         messages = notify.build_messages(runs, datetime(2026, 11, 30, 8, 48, tzinfo=timezone.utc))
-        self.assertEqual(messages[0], "1️⃣ 圖書館｜測試摘要\n時間：2026-11-30 16:48\n"
+        self.assertEqual(messages[0], "一 圖書館 | 測試摘要\n時間：2026-11-30 16:48\n"
                                      "整體：4/5 項通過\n甲 關鍵字✅\n乙 網路書店推薦✅\n"
                                      "丙 我的書房✅\n丁 新書輪播✅\n戊 資源列表❌")
         self.assertNotIn("電子資源登入", "\n".join(messages))
@@ -403,8 +403,8 @@ class LineRunnerTests(unittest.TestCase):
         message = notify.detail_message("未通過", [case])
         self.assertIn("原因：第 5 筆：載入逾時", message)
         self.assertIn("原因：伺服器錯誤", message)
-        self.assertIn("A ❌【關鍵字】1 筆", message)
-        self.assertIn("A-1 中文 科技", message)
+        self.assertIn("1 ❌【關鍵字】1 筆", message)
+        self.assertIn("1-1 中文 科技", message)
         self.assertIn("第 5 筆｜書名：世界史", message)
         self.assertNotIn("台灣史", message)
 
@@ -439,30 +439,30 @@ class LineRunnerTests(unittest.TestCase):
                 for suite, code, cases in zip(notify.SUITES, (0, 1, 0, 0, 1),
                                               (catalog, bookstore, shelf, covers, resources))]
         summary, failed, passed = notify.build_messages(runs, datetime(2026, 11, 30, 7, 5, tzinfo=timezone.utc))
-        self.assertEqual(summary, "1️⃣ 圖書館｜測試摘要\n時間：2026-11-30 15:05\n"
+        self.assertEqual(summary, "一 圖書館 | 測試摘要\n時間：2026-11-30 15:05\n"
                                   "整體：3/5 項通過\n甲 關鍵字✅\n乙 網路書店推薦❌\n"
                                   "丙 我的書房✅\n丁 新書輪播✅\n戊 資源列表❌")
-        self.assertTrue(failed.startswith("2️⃣ 未通過明細｜2 項\n\nA ❌【網路書店推薦】1 筆"))
-        self.assertIn("A-1 英文 health", failed)
+        self.assertTrue(failed.startswith("二 未通過明細\n\n1 ❌【網路書店推薦】1 筆"))
+        self.assertIn("1-1 英文 health", failed)
         self.assertIn("英文 health\n第 1 筆｜書名：Health 1\n原因：", failed)
         self.assertNotIn("Health 5", failed)
-        self.assertIn("B ❌【資源列表】3 筆\n\nB-1 電子期刊\n第 11 筆 清單或進度檢查\n連線註解：", failed)
-        self.assertIn("B-2 電子書", failed)
-        self.assertIn("B-3 網路資源", failed)
-        self.assertTrue(passed.startswith("3️⃣ 通過明細｜5 項\n\nA ✅【關鍵字】2 筆"))
-        self.assertIn("A-1 中文 管理\n[通過] 第 1 筆｜書名：書1", passed)
-        self.assertIn("A-2 英文 history", passed)
-        self.assertIn("B ✅【網路書店推薦】1 筆\n\nB-1 中文 教育", passed)
-        self.assertIn("D ✅【資源列表】5 筆\n\nD-1 資料庫\n第 41 筆 ProQuest 41\n連線註解：HTTP 200", passed)
-        self.assertIn("D-5 資料庫\n第 45 筆 ProQuest 45", passed)
-        self.assertTrue(passed.endswith("E ✅【新書輪播】1 筆\n\nE-1 110 筆封面正常"))
+        self.assertIn("2 ❌【資源列表】3 筆\n\n2-1 電子期刊\n第 11 筆 清單或進度檢查\n連線註解：", failed)
+        self.assertIn("2-2 電子書", failed)
+        self.assertIn("2-3 網路資源", failed)
+        self.assertTrue(passed.startswith("三 通過明細\n\n1 ✅【關鍵字】2 筆"))
+        self.assertIn("1-1 中文 管理\n[通過] 第 1 筆｜書名：書1", passed)
+        self.assertIn("1-2 英文 history", passed)
+        self.assertIn("2 ✅【網路書店推薦】1 筆\n\n2-1 中文 教育", passed)
+        self.assertIn("4 ✅【資源列表】5 筆\n\n4-1 資料庫\n第 41 筆 ProQuest 41\n連線註解：HTTP 200 (連線成功)", passed)
+        self.assertIn("4-5 資料庫\n第 45 筆 ProQuest 45", passed)
+        self.assertTrue(passed.endswith("5 ✅【新書輪播】1 筆\n\n5-1 110 筆封面正常"))
         self.assertNotIn("1. ", passed)
         self.assertNotIn("（2/3）", failed)
 
     def test_report_limits_include_emoji_and_explain_omitted_cases(self):
         cases = [{"suite": "館藏查詢", "name": "書" * 100, "passed": True, "reason": ""}
                  for _ in range(100)]
-        message = notify.detail_message("3️⃣ 通過明細｜1 項", cases)
+        message = notify.detail_message("三 通過明細", cases)
         self.assertLessEqual(notify.message_length(message), notify.LIMIT)
         self.assertIn("超過 LINE 字數上限", message)
         self.assertIn("JSON 報告", message)
