@@ -52,7 +52,7 @@ class LineRunnerTests(unittest.TestCase):
     def test_runnable_scripts_include_electronic_resources(self):
         self.assertEqual(
             [script for _, script, _ in notify.SUITES],
-            ["館藏查詢.py", "網路書店推薦.py", "我的書房.py", "新書輪播.py", "列表檢測.py", "登入檢測.py"],
+            ["館藏查詢.py", "網路書店推薦.py", "我的書房.py", "新書輪播.py", "列表檢測.py"],
         )
 
     def test_only_one_suite_still_sends_three_line_messages(self):
@@ -74,7 +74,8 @@ class LineRunnerTests(unittest.TestCase):
         messages = send.call_args.args[2]
         self.assertEqual(len(messages), 3)
         self.assertIn("整體：0/1 項通過", messages[0])
-        self.assertIn("未通過：新書輪播", messages[0])
+        self.assertIn("丁 新書輪播❌", messages[0])
+        self.assertNotIn("甲 關鍵字", messages[0])
         self.assertIn("缺圖", messages[1])
 
     def test_load_config_from_local_file(self):
@@ -218,12 +219,12 @@ class LineRunnerTests(unittest.TestCase):
                 for suite in notify.SUITES
             ]
             self.assertEqual(notify.main(), 1)
-            self.assertEqual(run.call_count, 6)
+            self.assertEqual(run.call_count, 5)
             self.assertEqual([call.args[3] for call in run.call_args_list],
-                             [240, 480, 480, 180, 1200, 480])
+                             [240, 480, 480, 180, 1200])
             combined = list(Path(directory).glob("*_完整報告.json"))
             self.assertEqual(len(combined), 1)
-            self.assertEqual(len(json.loads(combined[0].read_text(encoding="utf-8"))), 6)
+            self.assertEqual(len(json.loads(combined[0].read_text(encoding="utf-8"))), 5)
 
     def test_bad_line_config_still_keeps_complete_local_report(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -239,7 +240,7 @@ class LineRunnerTests(unittest.TestCase):
                 for suite in notify.SUITES
             ]
             self.assertEqual(notify.main(), 2)
-            self.assertEqual(run.call_count, 6)
+            self.assertEqual(run.call_count, 5)
             self.assertEqual(len(list(Path(directory).glob("*_完整報告.json"))), 1)
 
     def test_bookstore_failure_reports_failed_book_reason(self):
@@ -321,14 +322,14 @@ class LineRunnerTests(unittest.TestCase):
         messages = notify.build_messages([{"name": "館藏查詢", "code": 0, "cases": cases}], datetime.now(timezone.utc))
         self.assertEqual(len(messages), 3)
         self.assertIn("整體：1/1 項通過", messages[0])
-        self.assertIn("未通過：無", messages[0])
+        self.assertIn("甲 關鍵字✅", messages[0])
         self.assertIn("[通過] 第 1 筆｜書名：未取得", messages[2])
         self.assertNotIn("分類號：", "\n".join(messages))
         self.assertNotIn("https://", "\n".join(messages))
         self.assertIn("detail.cfm?id=1", cases[0]["books"][0]["url"])
         self.assertIn("無", messages[1])
 
-    def test_summary_lists_failed_suite_names_without_case_counts(self):
+    def test_summary_lists_suite_statuses_in_standard_order(self):
         from datetime import datetime, timezone
         runs = [
             {"name": "我的書房", "code": 1, "cases": [{"suite": "我的書房", "name": "A", "passed": False, "reason": "",
@@ -342,19 +343,24 @@ class LineRunnerTests(unittest.TestCase):
         ]
         messages = notify.build_messages(runs, datetime.now(timezone.utc))
         summary = messages[0]
-        self.assertEqual(len(summary.splitlines()), 4)
+        self.assertEqual(len(summary.splitlines()), 7)
         self.assertIn("整體：2/4 項通過", summary)
-        self.assertIn("未通過：我的書房, 館藏查詢", summary)
+        self.assertEqual(summary.splitlines()[3:],
+                         ["甲 關鍵字❌", "乙 網路書店推薦✅", "丙 我的書房❌", "丁 新書輪播✅"])
         self.assertNotIn("分類號", "\n".join(messages))
 
     def test_summary_uses_requested_taipei_format(self):
         from datetime import datetime, timezone
-        runs = [{"name": suite[0], "code": 0, "cases": [{"suite": suite[0],
-                 "name": "檢測", "passed": True, "reason": "", "url": suite[2]}]}
+        runs = [{"name": suite[0], "code": int(suite[0] == "電子資源列表"), "cases": [{"suite": suite[0],
+                 "name": "檢測", "passed": suite[0] != "電子資源列表", "reason": "", "url": suite[2]}]}
                 for suite in notify.SUITES]
-        summary = notify.build_messages(runs, datetime(2026, 11, 9, 8, 36, tzinfo=timezone.utc))[0]
-        self.assertEqual(summary, "1️⃣ 圖書館｜測試摘要\n時間：2026-11-09 16:36 台北標準時間\n"
-                                  "整體：6/6 項通過\n未通過：無")
+        runs.append({"name": "電子資源登入", "code": 1, "cases": [{"suite": "電子資源登入",
+                     "name": "登入診斷", "passed": False, "reason": "未能確認成功"}]})
+        messages = notify.build_messages(runs, datetime(2026, 11, 30, 8, 48, tzinfo=timezone.utc))
+        self.assertEqual(messages[0], "1️⃣ 圖書館｜測試摘要\n時間：2026-11-30 16:48\n"
+                                     "整體：4/5 項通過\n甲 關鍵字✅\n乙 網路書店推薦✅\n"
+                                     "丙 我的書房✅\n丁 新書輪播✅\n戊 資源列表❌")
+        self.assertNotIn("電子資源登入", "\n".join(messages))
 
     def test_opened_book_passes_and_omits_legacy_classification(self):
         cases = notify.normalize("館藏查詢", [{
@@ -397,7 +403,7 @@ class LineRunnerTests(unittest.TestCase):
         message = notify.detail_message("未通過", [case])
         self.assertIn("原因：第 5 筆：載入逾時", message)
         self.assertIn("原因：伺服器錯誤", message)
-        self.assertIn("A ❌【館藏查詢】1 筆", message)
+        self.assertIn("A ❌【關鍵字】1 筆", message)
         self.assertIn("A-1 中文 科技", message)
         self.assertIn("第 5 筆｜書名：世界史", message)
         self.assertNotIn("台灣史", message)
@@ -429,27 +435,25 @@ class LineRunnerTests(unittest.TestCase):
         shelf = notify.normalize("我的書房", [{"success": True}], 0, notify.SUITES[2][2])
         covers = notify.normalize("新書輪播", [{"name": f"新書{p}", "success": True}
                                            for p in range(110)], 0, notify.SUITES[3][2])
-        login_cases = notify.normalize("電子資源登入", [{"success": False, "reason": "未能確認成功"}],
-                                       1, notify.SUITES[5][2])
         runs = [{"name": suite[0], "code": code, "cases": cases}
-                for suite, code, cases in zip(notify.SUITES, (0, 1, 0, 0, 1, 1),
-                                              (catalog, bookstore, shelf, covers, resources, login_cases))]
+                for suite, code, cases in zip(notify.SUITES, (0, 1, 0, 0, 1),
+                                              (catalog, bookstore, shelf, covers, resources))]
         summary, failed, passed = notify.build_messages(runs, datetime(2026, 11, 30, 7, 5, tzinfo=timezone.utc))
-        self.assertEqual(summary, "1️⃣ 圖書館｜測試摘要\n時間：2026-11-30 15:05 台北標準時間\n"
-                                  "整體：3/6 項通過\n未通過：網路書店推薦, 電子資源列表, 電子資源登入")
-        self.assertTrue(failed.startswith("2️⃣ 未通過明細｜3 項\n\nA ❌【網路書店推薦】1 筆"))
+        self.assertEqual(summary, "1️⃣ 圖書館｜測試摘要\n時間：2026-11-30 15:05\n"
+                                  "整體：3/5 項通過\n甲 關鍵字✅\n乙 網路書店推薦❌\n"
+                                  "丙 我的書房✅\n丁 新書輪播✅\n戊 資源列表❌")
+        self.assertTrue(failed.startswith("2️⃣ 未通過明細｜2 項\n\nA ❌【網路書店推薦】1 筆"))
         self.assertIn("A-1 英文 health", failed)
         self.assertIn("英文 health\n第 1 筆｜書名：Health 1\n原因：", failed)
         self.assertNotIn("Health 5", failed)
-        self.assertIn("B ❌【電子資源列表】3 筆\n\nB-1 電子期刊\n第 11 筆 清單或進度檢查\n連線註解：", failed)
+        self.assertIn("B ❌【資源列表】3 筆\n\nB-1 電子期刊\n第 11 筆 清單或進度檢查\n連線註解：", failed)
         self.assertIn("B-2 電子書", failed)
         self.assertIn("B-3 網路資源", failed)
-        self.assertIn("C ❌【電子資源登入】1 筆\n\nC-1 電子資源登入\n原因：未能確認成功", failed)
-        self.assertTrue(passed.startswith("3️⃣ 通過明細｜5 項\n\nA ✅【館藏查詢】2 筆"))
+        self.assertTrue(passed.startswith("3️⃣ 通過明細｜5 項\n\nA ✅【關鍵字】2 筆"))
         self.assertIn("A-1 中文 管理\n[通過] 第 1 筆｜書名：書1", passed)
         self.assertIn("A-2 英文 history", passed)
         self.assertIn("B ✅【網路書店推薦】1 筆\n\nB-1 中文 教育", passed)
-        self.assertIn("D ✅【電子資源列表】5 筆\n\nD-1 資料庫\n第 41 筆 ProQuest 41\n連線註解：HTTP 200", passed)
+        self.assertIn("D ✅【資源列表】5 筆\n\nD-1 資料庫\n第 41 筆 ProQuest 41\n連線註解：HTTP 200", passed)
         self.assertIn("D-5 資料庫\n第 45 筆 ProQuest 45", passed)
         self.assertTrue(passed.endswith("E ✅【新書輪播】1 筆\n\nE-1 110 筆封面正常"))
         self.assertNotIn("1. ", passed)

@@ -37,7 +37,8 @@ class GuiCommandTests(unittest.TestCase):
 
     def test_quick_login_reuses_full_suite_and_propagates_result(self):
         for platform, name in (("圖書館", "我的書房"), ("電子資源", "電子資源登入")):
-            suite = next(item for item in platform_login.SUITES if item[0] == name)
+            suite = platform_login.LOGIN_SUITES[platform]
+            self.assertEqual(suite[0], name)
             for headless, code in ((True, 1), (False, 0)):
                 with self.subTest(platform=platform, headless=headless):
                     with patch.object(platform_login.subprocess, "run") as execute:
@@ -70,6 +71,9 @@ class GuiCommandTests(unittest.TestCase):
 
     def test_electronic_resource_selection_and_all_checkbox_command(self):
         self.assertEqual(gui.FUNCTIONS["電子資源"][0], "電子資源列表")
+        self.assertEqual(gui.SUITES[1:], ("館藏查詢", "網路書店推薦", "我的書房", "新書輪播", "電子資源列表"))
+        with self.assertRaises(ValueError):
+            gui.build_command("電子資源登入", False, True)
         self.assertEqual(gui.build_command("電子資源列表", False, True)[-3:],
                          ["--only", "電子資源列表", "--no-line"])
         self.assertNotIn("--only", gui.build_command("全部", False, True))

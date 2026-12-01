@@ -125,7 +125,7 @@ class ElectronicResourcesTests(unittest.TestCase):
                         button.click.assert_not_called()
 
     def test_report_and_url_use_electronic_resource_suite(self):
-        suite = notify.SUITES[-1]
+        suite = notify.ELECTRONIC_LOGIN_SUITE
         self.assertEqual(suite[0], "電子資源登入")
         cases = notify.normalize("電子資源登入", [{"success": True, "url": "https://erm.asia.edu.tw/user/profile/"}], 0, suite[2])
         self.assertTrue(cases[0]["passed"])

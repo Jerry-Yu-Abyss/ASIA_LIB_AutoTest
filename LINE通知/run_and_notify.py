@@ -29,10 +29,13 @@ SUITES = (
     ("我的書房", "我的書房.py", "https://aulib.asia.edu.tw/webpac/shelf_user.cfm"),
     ("新書輪播", "新書輪播.py", "https://aulib.asia.edu.tw/webpac/search.cfm"),
     ("電子資源列表", "列表檢測.py", "https://erm.asia.edu.tw/user/login/"),
-    ("電子資源登入", "登入檢測.py", "https://erm.asia.edu.tw/user/login/"),
 )
+SUITE_REPORT_LABELS = dict(zip((suite[0] for suite in SUITES),
+                              (("甲", "關鍵字"), ("乙", "網路書店推薦"), ("丙", "我的書房"),
+                               ("丁", "新書輪播"), ("戊", "資源列表"))))
+ELECTRONIC_LOGIN_SUITE = ("電子資源登入", "登入檢測.py", "https://erm.asia.edu.tw/user/login/")
 SUITE_RUNTIME_LIMITS = {"館藏查詢": 240, "網路書店推薦": 480, "我的書房": 300, "新書輪播": 180,
-                        "電子資源列表": 1200, "電子資源登入": 300}
+                        "電子資源列表": 1200}
 DEFAULT_TIMEOUT = 180
 
 def load_line_config(path: Path = LINE_CONFIG, *, broadcast: bool = False) -> tuple[str, str | None]:
@@ -244,7 +247,8 @@ def detail_message(title: str, cases: list[dict]) -> str:
             current_suite = case["suite"]
             position_in_suite = 0
             mark = "✅" if case.get("passed", True) else "❌"
-            heading = f"{suite_labels[current_suite]} {mark}【{line_text(current_suite)}】{len(grouped[current_suite])} 筆"
+            display_name = SUITE_REPORT_LABELS.get(current_suite, ("", current_suite))[1]
+            heading = f"{suite_labels[current_suite]} {mark}【{line_text(display_name)}】{len(grouped[current_suite])} 筆"
         else:
             heading = ""
         position_in_suite += 1
@@ -278,6 +282,9 @@ def detail_message(title: str, cases: list[dict]) -> str:
     return "\n\n".join(lines)
 
 def build_messages(runs: list[dict], when: datetime) -> list[str]:
+    suite_order = list(SUITE_REPORT_LABELS)
+    runs = sorted((run for run in runs if run["name"] in SUITE_REPORT_LABELS),
+                  key=lambda run: suite_order.index(run["name"]))
     cases = [case for run in runs for case in run["cases"]]
     failed = [case for case in cases if not case["passed"]]
     passed = [case for case in cases if case["passed"]]
@@ -286,12 +293,14 @@ def build_messages(runs: list[dict], when: datetime) -> list[str]:
         passed = [case for case in passed if case["suite"] != "新書輪播"]
         passed.append({"suite": "新書輪播", "name": f"{len(new_book_passed)} 筆封面正常",
                        "passed": True, "reason": "", "url": next(s[2] for s in SUITES if s[0] == "新書輪播")})
-    failed_suites = [run["name"] for run in runs if run["code"] != 0 or any(not c["passed"] for c in run["cases"])]
+    suite_passed = [run["code"] == 0 and bool(run["cases"]) and all(c["passed"] for c in run["cases"])
+                    for run in runs]
     summary = "\n".join([
         "1️⃣ 圖書館｜測試摘要",
-        f"時間：{when.astimezone(TAIPEI_TIMEZONE).strftime('%Y-%m-%d %H:%M')} 台北標準時間",
-        f"整體：{len(runs)-len(failed_suites)}/{len(runs)} 項通過",
-        "未通過：" + (", ".join(failed_suites) if failed_suites else "無"),
+        f"時間：{when.astimezone(TAIPEI_TIMEZONE).strftime('%Y-%m-%d %H:%M')}",
+        f"整體：{sum(suite_passed)}/{len(runs)} 項通過",
+        *(f"{SUITE_REPORT_LABELS[run['name']][0]} {SUITE_REPORT_LABELS[run['name']][1]}{'✅' if passed else '❌'}"
+          for run, passed in zip(runs, suite_passed)),
     ])
     return [summary, detail_message(f"2️⃣ 未通過明細｜{len({c['suite'] for c in failed})} 項", failed),
             detail_message(f"3️⃣ 通過明細｜{len({c['suite'] for c in passed})} 項", passed)]
@@ -332,7 +341,7 @@ def main() -> int:
         for suite in selected_suites:
             runtime_limit = args.max_runtime or max(
                 SUITE_RUNTIME_LIMITS[suite[0]], 2 * args.timeout + 120 if suite[0] in
-                ("網路書店推薦", "我的書房", "電子資源列表", "電子資源登入") else 0
+                ("網路書店推薦", "我的書房", "電子資源列表") else 0
             )
             print(f"正在執行：{suite[0]}（最多 {runtime_limit} 秒）...", flush=True)
             code, cases, log = run_suite(suite, args.seed, args.timeout, runtime_limit, stamp, args.headless)

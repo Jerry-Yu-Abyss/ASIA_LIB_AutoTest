@@ -46,7 +46,10 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(all_settings["suite"], "館藏查詢")
         electronic = schedule.validate({**base, "suite": "電子資源"})
         self.assertFalse(electronic["run_all"])
-        self.assertEqual(electronic["suite"], "電子資源登入")
+        self.assertEqual(electronic["suite"], "電子資源列表")
+        old_login = schedule.validate({**base, "suite": "電子資源登入"})
+        self.assertEqual(old_login["suite"], "電子資源列表")
+        self.assertFalse(old_login["run_all"])
 
 
 if __name__ == "__main__":

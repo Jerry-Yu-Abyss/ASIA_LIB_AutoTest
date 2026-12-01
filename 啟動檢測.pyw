@@ -10,6 +10,7 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 
+from LINE通知.run_and_notify import SUITES as TEST_SUITES
 from 排程設置 import schedule_tasks
 from 圖書館.環境檢查 import environment_ready
 from 圖書館.調用子程式.本機驗證碼 import save_selected_model, selected_model
@@ -20,8 +21,8 @@ ROOT = Path(__file__).resolve().parent
 PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 RUNNER = ROOT / "LINE通知" / "run_and_notify.py"
 REPORT_DIR = ROOT / ".local" / "reports"
-FUNCTIONS = {"圖書館": ("館藏查詢", "網路書店推薦", "我的書房", "新書輪播"),
-             "電子資源": ("電子資源列表", "電子資源登入")}
+FUNCTIONS = {"圖書館": tuple(suite[0] for suite in TEST_SUITES if not suite[0].startswith("電子資源")),
+             "電子資源": tuple(suite[0] for suite in TEST_SUITES if suite[0].startswith("電子資源"))}
 SUITES = ("全部", *FUNCTIONS["圖書館"], *FUNCTIONS["電子資源"])
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 

@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
+from LINE通知.run_and_notify import SUITES
 from 圖書館.環境檢查 import environment_ready
 
 
@@ -51,12 +52,11 @@ def validate(settings: dict) -> dict:
     days = sorted(set(days))
     if settings["frequency"] == "weekly" and not days:
         raise ValueError("每週排程請至少選擇一天")
-    suites = ("全部", "館藏查詢", "網路書店推薦", "我的書房", "新書輪播",
-              "電子資源", "電子資源列表", "電子資源登入")
+    suites = ("全部", *(suite[0] for suite in SUITES), "電子資源", "電子資源登入")
     if settings.get("suite") not in suites:
         raise ValueError("檢測項目不正確")
     old_suite = settings["suite"]
-    suite = "電子資源登入" if old_suite == "電子資源" else (
+    suite = "電子資源列表" if old_suite in ("電子資源", "電子資源登入") else (
         "館藏查詢" if old_suite == "全部" else old_suite)
     run_all = bool(settings.get("run_all", old_suite == "全部"))
     return {"frequency": settings["frequency"], "times": ", ".join(times), "days": days,

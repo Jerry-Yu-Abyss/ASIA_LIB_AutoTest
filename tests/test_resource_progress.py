@@ -301,7 +301,7 @@ class ResourceProgressTests(unittest.TestCase):
             listing.identity(link)
 
     def test_list_results_are_individual_line_cases(self):
-        fallback = notify.SUITES[-2][2]
+        fallback = notify.SUITES[-1][2]
         cases = notify.normalize("電子資源列表", [
             {"category": "資料庫", "position": 61, "name": "A", "success": True,
               "reason": "", "status": "HTTP 200", "connection_state": "可連線",

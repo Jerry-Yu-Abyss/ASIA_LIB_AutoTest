@@ -3,14 +3,15 @@
 import argparse
 import subprocess
 
-from LINE通知.run_and_notify import ROOT, SUITES, suite_command
+from LINE通知.run_and_notify import ELECTRONIC_LOGIN_SUITE, ROOT, SUITES, suite_command
 
 
-LOGIN_SUITES = {"圖書館": "我的書房", "電子資源": "電子資源登入"}
+LOGIN_SUITES = {"圖書館": next(suite for suite in SUITES if suite[0] == "我的書房"),
+                "電子資源": ELECTRONIC_LOGIN_SUITE}
 
 
 def run(platform: str, headless: bool = False, captcha_dialog: bool = False) -> int:
-    suite = next(item for item in SUITES if item[0] == LOGIN_SUITES[platform])
+    suite = LOGIN_SUITES[platform]
     command = suite_command(suite, headless=headless, captcha_dialog=captcha_dialog and platform == "電子資源")
     if platform == "圖書館":
         command.append("--login-only")
