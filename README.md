@@ -41,6 +41,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\環境設置\install_a
 以下 PowerShell 指令均在專案根目錄執行，使用安裝程式建立的 Python 環境。
 
 ```powershell
+# 開啟檢測視窗（固定使用專案環境）
+.\開啟檢測.cmd
+
+# 也可直接呼叫專案 Python，錯誤會顯示在 PowerShell
+& ".\.venv\Scripts\python.exe" ".\啟動檢測.pyw"
+
 # 執行全部檢測並傳送 LINE 結果
 .\.venv\Scripts\python.exe .\LINE通知\run_and_notify.py
 
@@ -59,6 +65,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\環境設置\install_a
 ```
 
 `--only` 可選館藏查詢、網路書店推薦、我的書房、新書輪播、電子資源列表；省略時執行全部五項。LINE 中的「關鍵字」對應 `--only 館藏查詢`，「資源列表」對應 `--only 電子資源列表`。`run_and_notify.py` 預設傳送 LINE，僅需檢測時請加 `--no-line`。其結束代碼為 `0`（全部通過）、`1`（有檢測未通過）或 `2`（執行錯誤）；參數用法可加 `--help` 查看。
+
+## 啟動錯誤排除
+
+2026-12-01 本機排查與修正紀錄：
+
+| 現象 | 原因與確認結果 | 處理方式 |
+| --- | --- | --- |
+| 雙擊 `啟動檢測.pyw` 無法開啟 | Windows 未設定 `.pyw` 的開啟程式；`cmd /c assoc .pyw` 回報找不到副檔名關聯。使用專案 Python 可正常建立 GUI。 | 改用 `開啟檢測.cmd`，或依上方 PowerShell 指令直接呼叫 `.venv\Scripts\python.exe`。 |
+| 從 PowerShell 執行 `開啟檢測.cmd` 出現 `is not recognized as an internal or external command` | 本次實測中，啟動檔使用 LF 換行時，Windows 命令處理器將部分內容解析成截斷的指令，例如 `'CHER_PYTHON" ('`。 | 將 `開啟檢測.cmd` 改為 CRLF 換行，並在 `.gitattributes` 設定 `/開啟檢測.cmd text eol=crlf`，確保 Git checkout 時維持 Windows 換行格式。 |
+
+修正後已透過 Windows PowerShell 實測 `開啟檢測.cmd` 與直接呼叫專案 Python 兩種方式，皆成功建立視窗、進入 GUI 事件迴圈，並以結束代碼 `0` 正常結束。驗證時視窗會自動關閉，未執行網站檢測或傳送 LINE。
 
 ## 資料夾分級
 
