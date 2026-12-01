@@ -23,18 +23,40 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\環境設置\install_a
 
 ## 日常使用
 
-- **檢測視窗**：雙擊 [`啟動檢測.pyw`](啟動檢測.pyw)。取消「全部」勾選後，從「功能選單」選圖書館或電子資源，再選測試項目；勾選「全部」會執行兩類所有項目。
+- **檢測視窗**：雙擊 [`開啟檢測.cmd`](開啟檢測.cmd)，固定使用專案的 `.venv` 環境。取消「全部」勾選後，從「功能選單」選圖書館或電子資源，再選測試項目；勾選「全部」會執行兩類所有項目。若啟動失敗，命令視窗會保留錯誤訊息。直接雙擊 `啟動檢測.pyw` 需要 Windows 已設定 `.pyw` 的 Python 開啟程式。
+- **單獨測試登入**：按「圖書館登入測試」或「電子資源登入測試」，使用 `config/測試帳號.local.json`，只執行完整檢測所用的登入流程，確認登入後結束。電子資源快捷測試支援驗證碼輸入視窗；兩種快捷測試皆沿用目前的驗證碼模型與「顯示瀏覽器操作」選項，不會傳送 LINE。若要產生完整報告與 LINE 回報，請選擇檢測項目並按「開始檢測」。
 - **自動排程**：在檢測視窗設定每日或每週的時間後，按「儲存／更新排程」。換電腦需重新儲存排程；操作說明見 [`排程設置/README.md`](排程設置/README.md)。
-- **命令列執行全部測試**：`.\.venv\Scripts\python.exe .\LINE通知\run_and_notify.py`；不傳 LINE 時加 `--no-line`，背景執行時加 `--headless`。LINE 設定與回報方式見 [`LINE通知/README.md`](LINE通知/README.md)。
 - **LINE 回報**：勾選「完成後傳送 LINE 結果」後，傳送測試摘要、未通過明細、通過明細三則訊息。摘要列出台北時間、整體通過比例，並以甲至戊及 ✅／❌ 顯示各項結果；全檢分母為 5，單項只列實際執行項目。明細依檢測項目分組為 A、B、C，逐筆標示 A-1、A-2、B-1；通過與未通過各自編號。新書輪播的通過封面數彙總於最後，完整逐筆資料保存在本機報告。設定與格式見 [`LINE通知/README.md`](LINE通知/README.md)。
-- **報告**：每次檢測的日誌與 JSON 報告存於 `.local/reports/`。
+- **報告**：透過「開始檢測」或 `run_and_notify.py` 執行時，各項日誌、逐筆 JSON 與彙整的 `*_完整報告.json` 存於 `.local/reports/`，可按「開啟報告資料夾」查看。
 - **電子資源登入診斷**：按「電子資源登入測試」快捷按鈕，或以 `python -m 電子資源.登入檢測` 單獨執行，不列入正式檢測選單、全檢或 LINE 統計。沿用 `config/測試帳號.local.json`；若頁面出現驗證碼欄位，會依設定以 Tesseract 或 PaddleOCR 辨識。正式的電子資源列表檢測會自行先登入。
-- **切換驗證碼模型**：主視窗按「切換模型」可選 Tesseract／PaddleOCR，選擇會儲存在 `config/captcha.local.json`，供後續登入、完整檢測與排程使用。命令列的 `--captcha-mode paddleocr` 可指定單次執行的模型，帳號設定的 `manual` 模式仍使用人工輸入。PaddleOCR 使用 `en_PP-OCRv5_mobile_rec` 英文模型與 CPU，首次使用會下載官方權重，後續使用本機快取。三種倍率至少兩次辨識一致才採用結果，網站拒絕時沿用原有五次上限。
+- **切換驗證碼模型**：主視窗按「切換模型」可選 Tesseract／PaddleOCR，選擇會儲存在 `config/captcha.local.json`，供後續登入、完整檢測與排程使用。支援此參數的獨立檢測程式可加 `--captcha-mode paddleocr` 指定單次執行的模型，帳號設定的 `manual` 模式仍使用人工輸入。PaddleOCR 使用 `en_PP-OCRv5_mobile_rec` 英文模型與 CPU，首次使用會下載官方權重，後續使用本機快取。三種倍率至少兩次辨識一致才採用結果，網站拒絕時沿用原有五次上限。
 - **電子資源列表**：選「電子資源列表」，或執行 `python -m 電子資源.列表檢測`。登入後依序瀏覽資料庫、電子期刊、電子書、網路資源，選擇排序 `-mti.sort,-category`、每頁 100 筆與列表檢視；每類依序點擊接續 5 筆的列表 `.link-main`，確認系統平台是否開啟。到清單末尾會從第一筆繼續，直到測滿 5 筆；例如網路資源只有 3 筆時，首輪順序是 1、2、3、1、2，下次從第 3 筆開始。日誌與 JSON 報告逐筆記錄連線狀態、註解、HTTP 狀態（瀏覽器可取得時）及目的網址；LINE 明細也顯示註解。已測筆數記於 `.local/電子資源進度.json`，可由 GUI 的「查看／調整進度」讀取、修改或開啟 JSON。例：已測至 60，下次從 61～65；取得明確的連線成功或失敗結果後都會記錄並接續下一筆，找不到入口或無法完成操作則保留該筆供下次重試。清單順序變動時停止該類，避免跳筆。HTTP 200 的連線註解為「連線成功」。
-- **指定題名診斷**：雙擊 [`電子資源/開啟資源診斷.cmd`](電子資源/開啟資源診斷.cmd)，選資料庫／電子期刊／電子書／網路資源，輸入題名的完整文字或片段，設定最多搜尋頁數（預設 3 頁），按「登入並搜尋」。找到後選擇結果並按「分析選取資源」；驗證碼可使用 Tesseract 或在 GUI 內手動輸入。GUI 會顯示連線回應，JSON 報告記在 `.local/reports/電子資源診斷_*.json`，包含搜尋頁面、候選題名、實際連結、文件請求與回應、跳轉、瀏覽器網路錯誤和最終狀態。HTTP 200 若落在登入頁仍判為未連到資源。為保護帳號，報告不記錄 Cookie、帳密、請求標頭及 URL 查詢參數。本工具不會修改電子資源列表的五筆進度。
+- **指定題名診斷**：雙擊 [`電子資源/開啟資源診斷.cmd`](電子資源/開啟資源診斷.cmd)，選資料庫／電子期刊／電子書／網路資源，輸入題名的完整文字或片段，設定最多搜尋頁數（預設 3 頁），按「登入並搜尋」。找到後選擇結果並按「分析選取資源」；驗證碼可選自動辨識（失敗時手動輸入）、PaddleOCR、Tesseract 或手動輸入。GUI 會顯示連線回應，JSON 報告記在 `.local/reports/電子資源診斷_*.json`，包含搜尋頁面、候選題名、實際連結、文件請求與回應、跳轉、瀏覽器網路錯誤和最終狀態。HTTP 200 若落在登入頁仍判為未連到資源。為保護帳號，報告不記錄 Cookie、帳密、請求標頭及 URL 查詢參數。本工具不會修改電子資源列表的五筆進度。
 - **分類號抓取工具**：參閱 [`個人化書單分類號抓取/README.md`](個人化書單分類號抓取/README.md)。
 
 帳號與 LINE 設定只保存在本機的 `config/*.local.json`，請勿公開分享。LINE 群發會傳給官方帳號的所有可接收訊息好友，請在檢測視窗明確勾選後使用。
+
+## 命令列執行
+
+以下 PowerShell 指令均在專案根目錄執行，使用安裝程式建立的 Python 環境。
+
+```powershell
+# 執行全部檢測並傳送 LINE 結果
+.\.venv\Scripts\python.exe .\LINE通知\run_and_notify.py
+
+# 執行全部檢測，不傳 LINE，背景執行 Chrome
+.\.venv\Scripts\python.exe .\LINE通知\run_and_notify.py --no-line --headless
+
+# 只執行電子資源列表，不傳 LINE
+.\.venv\Scripts\python.exe .\LINE通知\run_and_notify.py --only 電子資源列表 --no-line
+
+# 單獨測試登入，不傳 LINE
+.\.venv\Scripts\python.exe -m 平台登入測試 圖書館
+.\.venv\Scripts\python.exe -m 平台登入測試 電子資源 --captcha-dialog
+
+# 單獨檢查電子資源登入，指定本次使用 PaddleOCR
+.\.venv\Scripts\python.exe -m 電子資源.登入檢測 --captcha-mode paddleocr
+```
 
 `--only` 可選館藏查詢、網路書店推薦、我的書房、新書輪播、電子資源列表；省略時執行全部五項。LINE 中的「關鍵字」對應 `--only 館藏查詢`，「資源列表」對應 `--only 電子資源列表`。`run_and_notify.py` 預設傳送 LINE，僅需檢測時請加 `--no-line`。其結束代碼為 `0`（全部通過）、`1`（有檢測未通過）或 `2`（執行錯誤）；參數用法可加 `--help` 查看。
 
@@ -43,7 +65,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\環境設置\install_a
 ```text
 圖書館系統自動測試/
 ├─ README.md                   專案入口與使用說明
+├─ 開啟檢測.cmd                雙擊啟動，固定使用專案環境
 ├─ 啟動檢測.pyw                日常檢測 GUI
+├─ 平台登入測試.py             雙平台登入快捷測試入口
 ├─ requirements.txt            Python 套件清單
 ├─ 環境設置/                   新電腦安裝入口
 │  ├─ 開啟安裝精靈.cmd         雙擊開啟
@@ -60,12 +84,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\環境設置\install_a
 ├─ config/                     設定範例與本機設定
 │  ├─ 測試帳號.example.json
 │  ├─ line.example.json
+│  ├─ captcha.local.json        GUI 儲存的驗證碼模型選擇
 │  └─ *.local.json             安裝後建立；不納入版本庫
 ├─ 圖書館/                     網站檢測程式
 │  ├─ 環境檢查.py              判斷環境是否屬於目前電腦與位置
 │  ├─ 檢測功能/                各項獨立檢測
 │  └─ 調用子程式/              登入、驗證碼與網頁共用功能
-├─ 電子資源/                   電子資源登入獨立檢測
+├─ 電子資源/                   登入、列表、進度與指定題名診斷
 ├─ 個人化書單分類號抓取/     獨立的書單工具及說明
 ├─ tests/                      程式測試
 ├─ .venv/                      每台電腦各自建立；不納入版本庫
