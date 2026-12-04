@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from selenium.common.exceptions import (ElementClickInterceptedException,
-                                        StaleElementReferenceException, WebDriverException)
+                                        StaleElementReferenceException, TimeoutException, WebDriverException)
 from selenium.webdriver.common.by import By
 
 from LINE通知 import run_and_notify as notify
@@ -252,16 +252,16 @@ class ResourceProgressTests(unittest.TestCase):
     def test_external_page_http_status_and_browser_errors(self):
         driver = Mock()
         driver.current_url = "https://publisher.example/item?token=secret"
-        driver.title = "Resource homepage"
-        driver.find_element.return_value.text = "Available"
-        driver.execute_script.return_value = 200
+        page = {"url": driver.current_url, "title": "Resource homepage", "body": "Available",
+                "ready": "complete", "status": 200}
+        driver.execute_script.return_value = page
         result = listing.connection_result(driver)
         self.assertEqual(result, {"success": True, "status": "HTTP 200",
-                                  "connection_url": "https://publisher.example/item"})
-        driver.execute_script.return_value = 404
+                                  "connection_url": "https://publisher.example/item", "http_status": 200})
+        page["status"] = 404
         self.assertEqual(listing.connection_result(driver)["status"], "HTTP 404")
         self.assertFalse(listing.connection_result(driver)["success"])
-        driver.current_url = "chrome-error://chromewebdata/"
+        page["url"] = "chrome-error://chromewebdata/"
         self.assertEqual(listing.connection_result(driver)["status"], "瀏覽器連線錯誤")
 
     def test_http_200_note_is_connection_only(self):
@@ -281,7 +281,7 @@ class ResourceProgressTests(unittest.TestCase):
         link = Mock()
         link.get_attribute.return_value = "https://platform.example/resource"
         outcome = {"success": True, "status": "HTTP 200", "connection_url": "https://platform.example/resource"}
-        with patch.object(listing, "opened_page"), patch.object(listing, "connection_result", return_value=outcome):
+        with patch.object(listing, "opened_page"), patch.object(listing, "wait_resource_result", return_value=outcome):
             self.assertEqual(listing.check_connection(driver, link, "資料庫名稱"), outcome)
         link.click.assert_called_once_with()
         driver.find_elements.assert_not_called()
@@ -296,6 +296,19 @@ class ResourceProgressTests(unittest.TestCase):
         self.assertEqual(result["status"], "瀏覽器連線錯誤：ERR_CONNECTION_REFUSED")
         self.assertFalse(result["success"])
         self.assertEqual(result["connection_url"], "https://platform.example/resource")
+
+    def test_click_load_timeout_keeps_waiting_for_authentication_without_reclick(self):
+        driver = Mock(current_url="https://erm.asia.edu.tw/er/browse/db/",
+                      current_window_handle="main", window_handles=["main"])
+        link = Mock()
+        link.get_attribute.return_value = "https://platform.example/resource"
+        link.click.side_effect = TimeoutException("authentication still loading")
+        outcome = {"success": True, "status": "HTTP 200", "connection_url": "https://platform.example/resource"}
+        with patch.object(listing, "opened_page"), \
+             patch.object(listing, "wait_resource_result", return_value=outcome) as wait:
+            self.assertEqual(listing.check_connection(driver, link, "Resource"), outcome)
+        wait.assert_called_once_with(driver)
+        link.click.assert_called_once_with()
 
     def test_identity_uses_link_main_name_and_stable_target(self):
         link = Mock(text="資料庫名稱")

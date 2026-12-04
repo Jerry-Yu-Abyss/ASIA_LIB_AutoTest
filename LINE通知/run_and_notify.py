@@ -31,11 +31,11 @@ SUITES = (
     ("電子資源列表", "列表檢測.py", "https://erm.asia.edu.tw/user/login/"),
 )
 SUITE_REPORT_LABELS = dict(zip((suite[0] for suite in SUITES),
-                              (("甲", "關鍵字"), ("乙", "網路書店推薦"), ("丙", "我的書房"),
-                               ("丁", "新書輪播"), ("戊", "資源列表"))))
+                              (("1", "關鍵字"), ("2", "網路書店推薦"), ("3", "我的書房"),
+                               ("4", "新書輪播"), ("5", "資源列表"))))
 ELECTRONIC_LOGIN_SUITE = ("電子資源登入", "登入檢測.py", "https://erm.asia.edu.tw/user/login/")
 SUITE_RUNTIME_LIMITS = {"館藏查詢": 240, "網路書店推薦": 480, "我的書房": 300, "新書輪播": 180,
-                        "電子資源列表": 1200}
+                        "電子資源列表": 1800}
 DEFAULT_TIMEOUT = 180
 
 def load_line_config(path: Path = LINE_CONFIG, *, broadcast: bool = False) -> tuple[str, str | None]:
@@ -100,6 +100,10 @@ def connection_comment(item: dict) -> str:
     status = short(item.get("status") or "未取得狀態", 80)
     if item.get("success"):
         return f"{status} (連線成功)" if status.startswith("HTTP ") else "HTTP 狀態未取得 (頁面已載入)"
+    http = item.get("http_status")
+    if (status in ("安全驗證未完成", "資源登入未完成", "認證跳轉未完成")
+            and isinstance(http, (int, float)) and 100 <= http <= 599):
+        return f"HTTP {int(http)} ({status}，需人工確認)"
     descriptions = {
         "HTTP 401": "需要登入或身分驗證", "HTTP 403": "拒絕存取", "HTTP 404": "目的頁不存在",
         "HTTP 408": "請求逾時", "HTTP 429": "請求過於頻繁", "HTTP 500": "伺服器內部錯誤",
@@ -107,6 +111,11 @@ def connection_comment(item: dict) -> str:
         "平台連線逾時": "等待平台回應逾時", "點擊平台連結後未開啟頁面": "未開啟目的頁",
         "連線後仍停留館內網站": "未連至資源平台", "重新導向至登入頁": "需要登入",
         "目的頁沒有可讀內容": "無法確認頁面內容",
+        "安全驗證未完成": "等待後仍需安全驗證，請人工確認",
+        "資源登入未完成": "等待後仍需登入，請人工確認",
+        "認證跳轉未完成": "等待後仍未抵達資源平台",
+        "目的頁尚未完成載入": "等待後頁面仍未載入完成",
+        "目的頁未穩定": "等待後頁面仍持續變動",
     }
     note = descriptions.get(status)
     if note is None:

@@ -62,11 +62,7 @@ def open_page(headless: bool = False, target_url: str = TARGET_URL,
     options.add_argument("--disable-blink-features=AutomationControlled")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
-    options.add_argument(
-        "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    )
+    # 使用 Chrome 原生識別，避免固定舊版 UA 與實際版本／Client Hints 不一致。
     # 由 Selenium Manager 管理驅動，避免 .wdm 殘留鎖阻塞後續檢測。
     driver = webdriver.Chrome(options=options)
     if capture_network:

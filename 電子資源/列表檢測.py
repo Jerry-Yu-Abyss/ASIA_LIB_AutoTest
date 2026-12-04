@@ -41,6 +41,19 @@ ERROR_TITLES = ("無法連上", "無法存取", "找不到網頁", "This site ca
 
 UI_QUIET_MS = 400
 POLL_SECONDS = 0.2
+AUTH_WAIT_SECONDS = 45
+RESOURCE_STABLE_SECONDS = 3
+
+RESOURCE_STATE_SCRIPT = """
+const n=performance.getEntriesByType('navigation')[0];
+const visible=e=>!!(e.getClientRects().length && getComputedStyle(e).visibility!=='hidden');
+return {url:location.href,title:document.title,body:(document.body?.innerText||'').slice(0,12000),
+  ready:document.readyState,status:n?.responseStatus||0,document_id:performance.timeOrigin,
+  browser_error:document.documentURI.startsWith('chrome-error://'),
+  password:[...document.querySelectorAll('input[type=password]')].some(visible),
+  captcha:[...document.querySelectorAll('iframe[src*="challenges.cloudflare.com"],iframe[src*="recaptcha/api2/bframe"],iframe[src*="hcaptcha.com/captcha"]')].some(visible),
+  refresh:!!document.querySelector('meta[http-equiv="refresh" i]')};
+"""
 
 # 只追蹤館內清單的更新，不等待外部廣告或分析請求。
 UI_STATE_SCRIPT = """
@@ -483,40 +496,117 @@ def configured(driver, page: int) -> bool:
 
 
 def opened_page(driver, origin: str, handles: set[str]) -> bool:
-    """回傳是否開了新分頁；同分頁或新分頁都要有可讀的載入結果。"""
+    """只確認導覽已開始；內容與認證跳轉由 wait_resource_result 持續觀察。"""
     WebDriverWait(driver, 25).until(lambda d: len(d.window_handles) > len(handles) or d.current_url != origin)
     extra = set(driver.window_handles) - handles
     if extra:
         driver.switch_to.window(next(iter(extra)))
-    WebDriverWait(driver, 25).until(lambda d: d.current_url.startswith("chrome-error://") or
-        (d.current_url not in ("about:blank", "") and
-         d.execute_script("return document.readyState") in ("interactive", "complete")))
     return bool(extra)
 
 
-def connection_result(driver) -> dict:
-    url = driver.current_url
-    safe_url = urlsplit(url)._replace(query="", fragment="").geturl()
-    if url.startswith(("chrome-error://", "about:blank")):
-        return {"success": False, "status": "瀏覽器連線錯誤", "connection_url": safe_url}
+def classify_connection_page(page: dict) -> dict:
+    """HTTP 成功只代表回應；驗證頁、空白頁與轉址中介不能算資源成功。"""
+    url = page.get("url", "")
+    title = page.get("title", "").strip()
+    body = page.get("body", "").strip()
+    raw_status = page.get("status", 0)
+    http = int(raw_status) if isinstance(raw_status, (int, float)) else 0
+    result = {"success": False, "status": "目的頁尚未完成載入",
+              "connection_url": clean_url(url), "http_status": http}
+    def outcome(status, success=False):
+        return {**result, "status": status, "success": success}
+    if page.get("browser_error") or url.startswith("chrome-error://"):
+        return outcome("瀏覽器連線錯誤")
+    if not url or url.startswith("about:"):
+        return outcome("目的頁尚未完成載入")
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/").casefold()
     if same_site(url):
-        return {"success": False, "status": "連線後仍停留館內網站", "connection_url": safe_url}
-    title = driver.title.strip()
-    body = driver.find_element(By.TAG_NAME, "body").text.strip()
-    try:
-        status = driver.execute_script(
-            "return performance.getEntriesByType('navigation')[0]?.responseStatus || 0")
-    except Exception:
-        status = 0
-    status = int(status) if isinstance(status, (int, float)) else 0
-    if status >= 400:
-        return {"success": False, "status": f"HTTP {status}", "connection_url": safe_url}
+        return outcome("認證跳轉未完成" if path in ("/login", "/user/login") or
+                       path.startswith("/er/geter/") else "連線後仍停留館內網站")
+    challenge_titles = ("client challenge", "just a moment", "請稍候", "are you a robot",
+                        "verify you are human", "attention required!")
+    challenge_text = ("please complete the security check", "please confirm you are a human",
+                      "enter the characters seen in the image", "verify you are human",
+                      "checking your browser", "performing security verification",
+                      "安全驗證程序無法完成", "正在驗證您是否為真人")
+    if (page.get("captcha") or any(x in title.casefold() for x in challenge_titles)
+            or any(x in body.casefold() for x in challenge_text)):
+        return outcome("安全驗證未完成")
+    if (page.get("password") or path in ("/login", "/user/login", "/signin", "/sign-in", "/account/login")
+            or path.startswith(("/shibboleth.sso/", "/saml/", "/oauth/authorize"))):
+        return outcome("資源登入未完成")
+    # DOI 是轉址入口；收到它的 HTTP 200 仍不能證明已抵達出版平台。
+    host = (parts.hostname or "").casefold()
+    if (host in ("doi.org", "dx.doi.org") or host.startswith(("doi-org.erm.", "dx-doi-org.erm."))
+            or page.get("refresh") or title.casefold().startswith(("redirecting", "正在轉址"))):
+        return outcome("認證跳轉未完成")
+    if http >= 400:
+        return outcome(f"HTTP {http}")
     if any(error.casefold() in title.casefold() for error in ERROR_TITLES):
-        return {"success": False, "status": title[:80], "connection_url": safe_url}
-    if not body and status != 200:
-        return {"success": False, "status": "目的頁沒有可讀內容", "connection_url": safe_url}
-    return {"success": True, "status": f"HTTP {status}" if status else "頁面已載入（HTTP 狀態不可得）",
-            "connection_url": safe_url}
+        return outcome(title[:80])
+    if page.get("ready") != "complete" or (http != 0 and not 200 <= http < 300):
+        return outcome("目的頁尚未完成載入")
+    if not body:
+        return outcome("目的頁沒有可讀內容")
+    return outcome(f"HTTP {http}" if http else "頁面已載入（HTTP 狀態不可得）", True)
+
+
+def connection_result(driver) -> dict:
+    return classify_connection_page(driver.execute_script(RESOURCE_STATE_SCRIPT))
+
+
+def wait_resource_result(driver, timeout: float = AUTH_WAIT_SECONDS,
+                         stable_seconds: float = RESOURCE_STABLE_SECONDS) -> dict:
+    """保留同一分頁及 Cookie 等待跳轉，不重送請求；成功頁必須持續安定。"""
+    started = time.monotonic()
+    stable_since = None
+    previous = None
+    history = []
+    last_signature = None
+    outcome = {"success": False, "status": "目的頁尚未完成載入", "connection_url": ""}
+    while True:
+        try:
+            page = driver.execute_script(RESOURCE_STATE_SCRIPT)
+            now = time.monotonic()
+            outcome = classify_connection_page(page)
+            # 文件重載或 SPA 的主要內容變更時重新計算，不只比較網址。
+            signature = (outcome["connection_url"], outcome["status"], outcome.get("http_status"),
+                         page.get("title", ""), page.get("document_id"),
+                         " ".join(page.get("body", "").split())[:500])
+            if signature != last_signature:
+                record = {"elapsed_s": round(now-started, 3),
+                          **outcome}
+                if len(history) < 50:
+                    history.append(record)
+                event("resource_observation", **record)
+                last_signature = signature
+            if outcome["success"]:
+                if signature != previous:
+                    stable_since = now
+                if (stable_since is not None and now-stable_since >= stable_seconds
+                        and now-started <= timeout):
+                    return {**outcome, "authentication_wait_s": round(time.monotonic()-started, 3),
+                            "connection_observations": history}
+            else:
+                stable_since = None
+            previous = signature
+        except (StaleElementReferenceException, WebDriverException) as exc:
+            if isinstance(exc, NoSuchWindowException):
+                raise
+            # 導覽切換時 execution context 可能短暫消失，不能沿用先前的成功候選。
+            stable_since = previous = None
+            outcome = {"success": False, "status": "目的頁尚未完成載入",
+                       "connection_url": outcome["connection_url"]}
+        remaining = timeout - (time.monotonic()-started)
+        if remaining <= 0:
+            if outcome["success"]:
+                outcome = {**outcome, "success": False, "status": "目的頁未穩定"}
+            event("resource_wait_timeout", status=outcome["status"],
+                  url=outcome["connection_url"], duration_s=round(time.monotonic()-started, 3))
+            return {**outcome, "authentication_wait_s": round(time.monotonic()-started, 3),
+                    "connection_observations": history}
+        time.sleep(min(POLL_SECONDS, remaining))
 
 
 class BeforeClickStale(RuntimeError):
@@ -546,7 +636,8 @@ def check_connection(driver, link, title: str) -> dict:
                     driver.execute_script("arguments[0].click();", link)
                 event("recovery", description="資源平台", cause="ElementClickInterceptedException")
         except TimeoutException:
-            return {"success": False, "status": "平台連線逾時", "connection_url": target}
+            # 點擊後等待 load 逾時仍可能正處理認證，繼續觀察已開啟的分頁。
+            event("resource_navigation_timeout", url=target)
         except WebDriverException as exc:
             error = re.search(r"net::(ERR_[A-Z0-9_]+)", str(exc))
             if error:
@@ -557,12 +648,7 @@ def check_connection(driver, link, title: str) -> dict:
             opened_page(driver, origin, handles)
         except TimeoutException:
             return {"success": False, "status": "點擊平台連結後未開啟頁面", "connection_url": target}
-        if same_site(driver.current_url):
-            try:
-                WebDriverWait(driver, 8).until(lambda current: not same_site(current.current_url))
-            except TimeoutException:
-                pass
-        outcome = connection_result(driver)
+        outcome = wait_resource_result(driver)
         if outcome["connection_url"].startswith("chrome-error://") and target:
             outcome["connection_url"] = target
         return outcome
@@ -583,6 +669,8 @@ def check_connection(driver, link, title: str) -> dict:
 def connection_state(status: str, success: bool) -> str:
     if success:
         return "可連線"
+    if status in ("安全驗證未完成", "資源登入未完成", "認證跳轉未完成"):
+        return "認證未完成"
     if status in ("HTTP 401", "HTTP 403"):
         return "拒絕存取"
     if status == "HTTP 404":
@@ -599,6 +687,10 @@ def connection_note(status: str, success: bool) -> str:
     """只說明平台連線結果。"""
     if success:
         return "連線成功。" if status.startswith("HTTP ") else "頁面可連線；HTTP 狀態未取得。"
+    if status in ("安全驗證未完成", "資源登入未完成", "認證跳轉未完成"):
+        return "已保留同一分頁等待認證，仍未進入資源內容；需人工確認，不能據此判定資源失效。"
+    if status in ("目的頁未穩定", "目的頁尚未完成載入"):
+        return "等待期限內未取得穩定的資源頁面。"
     if status in ("HTTP 401", "HTTP 403"):
         return "平台已回應但拒絕存取；可能需要登入、授權或受到安全機制限制。"
     if status == "HTTP 404":
