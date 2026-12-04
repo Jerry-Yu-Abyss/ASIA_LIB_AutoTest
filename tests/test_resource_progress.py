@@ -14,6 +14,13 @@ from 電子資源 import 列表檢測 as listing, 進度
 
 
 class ResourceProgressTests(unittest.TestCase):
+    def setUp(self):
+        # 這組測試檢查進度與結果判定；瀏覽器的安定等待另以實際 Chrome 驗證。
+        for name in ("wait_ui_ready", "prepare_click"):
+            patcher = patch.object(listing, name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_list_view_clicks_label_for_book_info_radio(self):
         driver, row, label, radio = Mock(), Mock(), Mock(), Mock()
         row.find_elements.return_value = [label]
@@ -22,7 +29,7 @@ class ResourceProgressTests(unittest.TestCase):
         radio.is_selected.side_effect = [False, True]
 
         class Wait:
-            def __init__(self, current_driver, _timeout):
+            def __init__(self, current_driver, _timeout, **_kwargs):
                 self.driver = current_driver
 
             def until(self, condition):
@@ -46,7 +53,7 @@ class ResourceProgressTests(unittest.TestCase):
         driver.find_element.return_value.is_selected.return_value = True
 
         class Wait:
-            def __init__(self, current_driver, _timeout):
+            def __init__(self, current_driver, _timeout, **_kwargs):
                 self.driver = current_driver
 
             def until(self, condition):
@@ -64,7 +71,7 @@ class ResourceProgressTests(unittest.TestCase):
         found = [(Mock(), old, Mock()), (Mock(), fresh, Mock())]
 
         class Wait:
-            def __init__(self, current_driver, _timeout):
+            def __init__(self, current_driver, _timeout, **_kwargs):
                 self.driver = current_driver
 
             def until(self, condition):
@@ -87,7 +94,7 @@ class ResourceProgressTests(unittest.TestCase):
         driver.find_element.return_value = fresh
 
         class Wait:
-            def __init__(self, current_driver, _timeout):
+            def __init__(self, current_driver, _timeout, **_kwargs):
                 self.driver = current_driver
 
             def until(self, condition):

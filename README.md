@@ -66,6 +66,29 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\環境設置\install_a
 
 `--only` 可選館藏查詢、網路書店推薦、我的書房、新書輪播、電子資源列表；省略時執行全部五項。LINE 中的「關鍵字」對應 `--only 館藏查詢`，「資源列表」對應 `--only 電子資源列表`。`run_and_notify.py` 預設傳送 LINE，僅需檢測時請加 `--no-line`。其結束代碼為 `0`（全部通過）、`1`（有檢測未通過）或 `2`（執行錯誤）；參數用法可加 `--help` 查看。
 
+## 電子資源操作逾時觀察
+
+列表檢測會另存操作時間軸：指定 `--report-json results.json` 時，產生 `results.operations.jsonl` 與 `results.operations.summary.json`；未指定報告時存於 `.local/reports/`。也可用 `--operation-log` 指定時間軸路徑。終端顯示各階段耗時及最後的事件次數。
+
+| 觀察點 | 紀錄與判讀 |
+| --- | --- |
+| 點擊間隔及耗時 | `click.interval_s` 是相鄰操作的開始時間差；`operation_end` 中「點擊」的 `duration_s` 是該次點擊耗時。`description` 區分導覽、排序、每頁筆數、列表檢視及資源平台。 |
+| 頁面載入 | `wait_ready.state.navigation` 的 `response_ms`、`dom_ms`、`load_ms` 是從該頁導覽開始算起的回應結束、DOM 就緒及載入完成時間，單位毫秒。它們屬於目前的清單頁；資源平台結果另記於逐筆報告。 |
+| 非同步清單更新 | `wait_ready.duration_s` 是本次等待時間；`state.pending` 是尚未完成的館內清單請求，`requests` 是該頁累計請求數，`quiet_ms` 是最近更新至今的安定時間，`resources` 是目前清單入口數。設定值已改變但清單請求未完成時，會繼續等候。 |
+| 捲動與遮擋 | 記錄視窗大小、捲動位置；`click_target_ready`／`click_blocked` 記錄元素矩形、點擊中心是否可用及遮擋元素的標籤與 class。先立即捲動，再確認位置連續兩次穩定。 |
+| 重試與發生次數 | `recovery` 記錄展開收合選單或點擊攔截後恢復；`retry` 記錄重定位；`wait_timeout`、`control_failure`、`category_failure` 分別計算等待逾時、逐筆操作未完成及分類未完成。巢狀的 `operation_error` 可能記錄同一錯誤經過的多個階段，不能直接當成失敗筆數。 |
+
+等待每 0.2 秒檢查一次，清單請求歸零且相關 DOM 安定至少 0.4 秒後才接續操作。一般清單更新上限 20 秒，點擊位置安定檢查上限 5 秒；不以一律延長等待掩蓋隱藏選單或舊元素問題。窄視窗會先展開包含分類的選單；點擊前元素失效可重定位同一資源，最多嘗試三次，識別不同立即停止，點擊後的例外不自動重送。
+
+可複製進度做重現測試；以下直接執行列表檢測，不發送 LINE，測試進度寫入副本：
+
+```powershell
+Copy-Item .local/電子資源進度.json .local/debug-progress.json
+.\.venv\Scripts\python.exe -m 電子資源.列表檢測 --non-interactive --progress-file .local/debug-progress.json --report-json .local/reports/debug-results.json
+```
+
+清單準備失敗回報「操作未完成」，代表尚未取得資源平台的連線結果。時間軸不保存帳密、Cookie、網頁本文或網址查詢參數。
+
 ## 啟動錯誤排除
 
 2026-12-01 本機排查與修正紀錄：

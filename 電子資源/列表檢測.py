@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
 import re
 import sys
+import time
 from urllib.parse import urlsplit
 
-from selenium.common.exceptions import (ElementClickInterceptedException, StaleElementReferenceException,
+from selenium.common.exceptions import (ElementClickInterceptedException, ElementNotInteractableException,
+                                        NoSuchWindowException, StaleElementReferenceException,
                                         TimeoutException, WebDriverException)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -20,6 +23,7 @@ from 圖書館.調用子程式.帳號登入 import DEFAULT_CONFIG, load_config, 
 from 圖書館.調用子程式.查詢共用 import open_page
 from 電子資源.登入檢測 import HOST, TARGET_URL, authenticated, submit_login
 from 電子資源 import 進度
+from 電子資源.操作觀測 import ACTIVE, OperationTrace, clean_url, click_event, event, observed, operation
 
 
 PER_RUN = 5
@@ -34,6 +38,87 @@ CATEGORY_PATHS = {"資料庫": "/er/browse/db/", "電子期刊": "/er/browse/ej/
 ERROR_TITLES = ("無法連上", "無法存取", "找不到網頁", "This site can’t be reached",
                 "This site can't be reached", "Access Denied", "Forbidden", "Not Found",
                 "Service Unavailable", "Bad Gateway")
+
+UI_QUIET_MS = 400
+POLL_SECONDS = 0.2
+
+# 只追蹤館內清單的更新，不等待外部廣告或分析請求。
+UI_STATE_SCRIPT = """
+if (!window.__resourceUI) {
+  const s = window.__resourceUI = {pending:0, requests:0, last:performance.now()};
+  const relevant = raw => {try {const u=new URL(raw,location.href);
+    return u.origin===location.origin && u.pathname.startsWith('/er/');} catch {return false;}};
+  const begin = () => {s.pending++; s.requests++; s.last=performance.now();};
+  const end = () => {s.pending=Math.max(0,s.pending-1); s.last=performance.now();};
+  const fetch = window.fetch;
+  window.fetch = function(...args) {
+    if (!relevant(args[0]?.url || args[0])) return fetch.apply(this,args);
+    begin(); try {return fetch.apply(this,args).finally(end);} catch(e) {end(); throw e;}
+  };
+  const open=XMLHttpRequest.prototype.open, send=XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open=function(method,url,...args) {
+    this.__resourceRequest=relevant(url); return open.call(this,method,url,...args);
+  };
+  XMLHttpRequest.prototype.send=function(...args) {
+    if (this.__resourceRequest) {begin(); this.addEventListener('loadend',end,{once:true});}
+    try {return send.apply(this,args);} catch(e) {if(this.__resourceRequest) end(); throw e;}
+  };
+  new MutationObserver(records => {
+    if(records.some(r => {const e=r.target.nodeType===1?r.target:r.target.parentElement;
+      return e && (e.matches('#content-list, #search-count, #page_footer, .row.g-2.g-lg-3.align-items-center') ||
+       e.closest('#content-list, #search-count, #page_footer, .row.g-2.g-lg-3.align-items-center'));}))
+      s.last=performance.now();
+  }).observe(document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true});
+}
+const s=window.__resourceUI, n=performance.getEntriesByType('navigation')[0];
+return {ready:document.readyState,pending:s.pending,requests:s.requests,
+  quiet_ms:Math.round(performance.now()-s.last),
+  resources:document.querySelectorAll('#content-list .link-main').length,
+  scroll_y:Math.round(scrollY),viewport:[innerWidth,innerHeight],
+  navigation:n?{response_ms:Math.round(n.responseEnd),dom_ms:Math.round(n.domContentLoadedEventEnd),
+    load_ms:Math.round(n.loadEventEnd),status:n.responseStatus || 0}:null};
+"""
+
+
+def wait_ui_ready(driver, description: str, timeout: float = 20) -> None:
+    """等待清單請求完成且 DOM 安定，避免只看到 select.value 就接續點擊。"""
+    started = time.perf_counter()
+    polls = 0
+    state = {}
+    def ready(current):
+        nonlocal polls, state
+        polls += 1
+        try:
+            state = current.execute_script(UI_STATE_SCRIPT)
+            return (isinstance(state, dict) and state.get("ready") in ("interactive", "complete")
+                    and state.get("pending") == 0 and state.get("quiet_ms", 0) >= UI_QUIET_MS)
+        except StaleElementReferenceException:
+            return False
+    try:
+        WebDriverWait(driver, timeout, poll_frequency=POLL_SECONDS).until(ready)
+    except TimeoutException:
+        event("wait_timeout", description=description, duration_s=round(time.perf_counter()-started, 3),
+              polls=polls, state=state, url=clean_url(driver.current_url))
+        raise RuntimeError(f"{description}等待頁面更新逾時") from None
+    event("wait_ready", description=description, duration_s=round(time.perf_counter()-started, 3),
+          polls=polls, state=state, url=clean_url(driver.current_url))
+
+
+def reveal_navigation(driver, xpath: str) -> None:
+    """捲回頁首並展開包含目標的收合選單，不點擊隱藏的連結。"""
+    driver.execute_script("window.scrollTo({top:0,left:0,behavior:'instant'});")
+    for toggle in driver.find_elements(By.CSS_SELECTOR, "[data-bs-toggle='collapse'], [data-toggle='collapse']"):
+        try:
+            selector = toggle.get_attribute("data-bs-target") or toggle.get_attribute("data-target")
+            if not selector or not selector.startswith("#") or not toggle.is_displayed():
+                continue
+            panels = driver.find_elements(By.CSS_SELECTOR, selector)
+            if panels and panels[0].find_elements(By.XPATH, "." + xpath) and not panels[0].is_displayed():
+                with click_event("展開分類導覽列"):
+                    toggle.click()
+                event("recovery", description="已展開收合的分類導覽列")
+        except StaleElementReferenceException:
+            continue
 
 
 def same_site(url: str) -> bool:
@@ -58,26 +143,73 @@ def controls(driver):
 
 def click_fresh(driver, xpath: str, description: str) -> None:
     """重新取得選單元素；固定選單擋住點擊時在該連結上觸發 click。"""
+    wait_ui_ready(driver, description)
+    if description.endswith(("導覽列", "題名瀏覽")):
+        reveal_navigation(driver, xpath)
+    attempts = 0
     def attempt(current):
+        nonlocal attempts
+        attempts += 1
         try:
             links = current.find_elements(By.XPATH, xpath)
             link = next((element for element in links if element.is_displayed()), None)
             if link is None:
                 return False
-            current.execute_script("arguments[0].scrollIntoView({block: 'center'});", link)
+            prepare_click(current, link, description)
             try:
-                link.click()
+                with click_event(description):
+                    link.click()
             except ElementClickInterceptedException:
                 # 捲動後固定導覽列仍可能把 Selenium 的點擊座標推到畫面外。
                 link = current.find_element(By.XPATH, xpath)
-                current.execute_script("arguments[0].click();", link)
+                prepare_click(current, link, description)
+                with click_event(description, "javascript"):
+                    current.execute_script("arguments[0].click();", link)
+                event("recovery", description=description, cause="ElementClickInterceptedException")
             return True
-        except StaleElementReferenceException:
+        except (StaleElementReferenceException, ElementNotInteractableException):
+            event("retry", description=description, attempt=attempts)
             return False
     try:
-        WebDriverWait(driver, 15).until(attempt)
+        WebDriverWait(driver, 15, poll_frequency=POLL_SECONDS).until(attempt)
     except TimeoutException:
+        event("wait_timeout", description=description, attempts=attempts,
+              url=clean_url(driver.current_url), navigation=driver.execute_script("""
+                const found=document.evaluate(arguments[0],document,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null);
+                const links=Array.from({length:found.snapshotLength},(_,i)=>found.snapshotItem(i));
+                return {matched:links.length,visible:links.filter(e=>!!e.getClientRects().length).length,
+                  viewport:[innerWidth,innerHeight],scroll_y:Math.round(scrollY),
+                  collapsed:[...document.querySelectorAll('.navbar-collapse')].map(e=>({
+                    id:e.id,display:getComputedStyle(e).display,classes:e.className}))};
+              """, xpath))
         raise RuntimeError(f"無法點擊{description}") from None
+
+
+def prepare_click(driver, link, description: str) -> None:
+    """停用 smooth 捲動，等元素位置穩定且點擊中心未被遮住。"""
+    driver.execute_script(
+        "arguments[0].scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});", link)
+    previous = None
+    last = {}
+    def stable(current):
+        nonlocal previous, last
+        last = current.execute_script("""
+          const e=arguments[0],r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;
+          const hit=document.elementFromPoint(x,y);
+          return {rect:[r.x,r.y,r.width,r.height].map(Math.round),
+            clear:!!hit && (e===hit || e.contains(hit)),
+            blocker:hit?hit.tagName+'.'+String(hit.className).slice(0,120):'outside viewport'};
+        """, link)
+        rect = last.get("rect")
+        result = last.get("clear") and rect == previous and rect is not None
+        previous = rect
+        return result
+    try:
+        WebDriverWait(driver, 5, poll_frequency=POLL_SECONDS).until(stable)
+    except TimeoutException:
+        event("click_blocked", description=description, state=last)
+        raise ElementNotInteractableException(f"{description}位置不穩定或被遮擋") from None
+    event("click_target_ready", description=description, state=last)
 
 
 def category_ready(driver, name: str) -> bool:
@@ -86,7 +218,10 @@ def category_ready(driver, name: str) -> bool:
             and bool(controls(driver)))
 
 
+@observed("進入分類")
 def open_category(driver, name: str) -> None:
+    event("category_start", category=name)
+    wait_ui_ready(driver, f"{name}分類切換前")
     if category_ready(driver, name):
         return
     nav_item = ("//*[contains(concat(' ', normalize-space(@class), ' '), ' nav-item ') and "
@@ -108,9 +243,12 @@ def open_category(driver, name: str) -> None:
             raise RuntimeError(f"{name} 清單未完成更新") from None
     if not same_site(driver.current_url):
         raise RuntimeError(f"{name} 清單跳至非預期網站")
+    wait_ui_ready(driver, f"{name}分類載入")
 
 
+@observed("設定下拉選單")
 def set_dropdown(driver, index: int, value: str, description: str) -> None:
+    wait_ui_ready(driver, f"{description}設定前")
     def apply(current):
         try:
             found = controls(current)
@@ -119,7 +257,8 @@ def set_dropdown(driver, index: int, value: str, description: str) -> None:
             element = found[index]
             if element.get_attribute("value") == value:
                 return True
-            Select(element).select_by_value(value)
+            with click_event(description):
+                Select(element).select_by_value(value)
         except StaleElementReferenceException:
             pass
         return False
@@ -127,6 +266,7 @@ def set_dropdown(driver, index: int, value: str, description: str) -> None:
         WebDriverWait(driver, 20).until(apply)
     except TimeoutException:
         raise RuntimeError(f"{description}設定未成功更新") from None
+    wait_ui_ready(driver, f"{description}設定後")
 
 
 def control_values(driver) -> bool:
@@ -138,6 +278,7 @@ def control_values(driver) -> bool:
         return False
 
 
+@observed("設定列表")
 def select_controls(driver) -> int:
     set_dropdown(driver, 1, SORT_VALUE, "排序")
     set_dropdown(driver, 2, str(PER_PAGE), "每頁筆數")
@@ -158,9 +299,11 @@ def select_controls(driver) -> int:
     return total
 
 
+@observed("設定列表檢視")
 def choose_list_view(driver) -> None:
     """網站用 label[for=bookInfo-list] 切換列表，對應的 radio 表示選取狀態。"""
     selector = 'label.btn.btn-outline-accessory.btn-sm[for="bookInfo-list"]'
+    wait_ui_ready(driver, "切換列表檢視前")
     def attempt(current):
         try:
             found = controls(current)
@@ -175,7 +318,9 @@ def choose_list_view(driver) -> None:
                 return False
             if current.find_element(By.ID, "bookInfo-list").is_selected():
                 return True
-            labels[0].click()
+            prepare_click(current, labels[0], "列表檢視")
+            with click_event("列表檢視"):
+                labels[0].click()
         except StaleElementReferenceException:
             return False
         return False
@@ -183,6 +328,7 @@ def choose_list_view(driver) -> None:
         WebDriverWait(driver, 10).until(attempt)
     except TimeoutException:
         raise RuntimeError("找不到列表檢視標籤或列表檢視未成功啟用") from None
+    wait_ui_ready(driver, "切換列表檢視後")
 
 
 def visible_resources(driver) -> list:
@@ -279,7 +425,9 @@ def page_input(driver):
     raise RuntimeError("找不到唯一的頁數輸入欄位")
 
 
+@observed("切換頁碼")
 def go_to_page(driver, page: int) -> None:
+    wait_ui_ready(driver, f"第{page}頁切換前")
     if page == 1 and result_total(driver) <= PER_PAGE:
         return
     field = page_input(driver)
@@ -287,7 +435,8 @@ def go_to_page(driver, page: int) -> None:
         return
     before = identity(visible_resources(driver)[0])[1]
     field.clear()
-    field.send_keys(str(page), Keys.ENTER)
+    with click_event("送出頁碼", "keyboard"):
+        field.send_keys(str(page), Keys.ENTER)
     try:
         WebDriverWait(driver, 20).until(lambda d: visible_resources(d)
             and identity(visible_resources(d)[0])[1] != before
@@ -298,9 +447,11 @@ def go_to_page(driver, page: int) -> None:
     field = page_input(driver)
     if field.get_attribute("value") != str(page):
         raise RuntimeError(f"頁碼沒有停在第 {page} 頁")
+    wait_ui_ready(driver, f"第{page}頁載入")
     validate_page(driver)
 
 
+@observed("準備分類列表")
 def prepare(driver, category: str, position: int) -> int:
     stage = "進入分類"
     try:
@@ -314,7 +465,9 @@ def prepare(driver, category: str, position: int) -> int:
             go_to_page(driver, (position - 1) // PER_PAGE + 1)
         return total
     except Exception as exc:
-        detail = str(exc).splitlines()[0] or type(exc).__name__
+        detail = (str(exc).splitlines() or [type(exc).__name__])[0]
+        event("preparation_failure", category=category, stage=stage,
+              error_type=type(exc).__name__, url=clean_url(driver.current_url))
         raise RuntimeError(f"{category}{stage}失敗：{detail}") from exc
 
 
@@ -336,7 +489,8 @@ def opened_page(driver, origin: str, handles: set[str]) -> bool:
     if extra:
         driver.switch_to.window(next(iter(extra)))
     WebDriverWait(driver, 25).until(lambda d: d.current_url.startswith("chrome-error://") or
-        d.execute_script("return document.readyState") in ("interactive", "complete"))
+        (d.current_url not in ("about:blank", "") and
+         d.execute_script("return document.readyState") in ("interactive", "complete")))
     return bool(extra)
 
 
@@ -365,20 +519,32 @@ def connection_result(driver) -> dict:
             "connection_url": safe_url}
 
 
+class BeforeClickStale(RuntimeError):
+    """尚未點擊平台，可安全重新定位同一筆；點擊後的例外不重送。"""
+
+
+@observed("資源連線")
 def check_connection(driver, link, title: str) -> dict:
     """僅點擊當筆列表的 .link-main，檢查實際開啟的系統平台。"""
     origin = driver.current_url
     original_handle = driver.current_window_handle
     handles = set(driver.window_handles)
-    href = link.get_attribute("href") or ""
+    try:
+        href = link.get_attribute("href") or ""
+        prepare_click(driver, link, "資源平台")
+    except StaleElementReferenceException as exc:
+        raise BeforeClickStale("清單在點擊前更新") from exc
     target = urlsplit(href)._replace(query="", fragment="").geturl()
     try:
-        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", link)
         try:
             try:
-                link.click()
+                with click_event("資源平台"):
+                    link.click()
             except ElementClickInterceptedException:
-                driver.execute_script("arguments[0].click();", link)
+                prepare_click(driver, link, "資源平台")
+                with click_event("資源平台", "javascript"):
+                    driver.execute_script("arguments[0].click();", link)
+                event("recovery", description="資源平台", cause="ElementClickInterceptedException")
         except TimeoutException:
             return {"success": False, "status": "平台連線逾時", "connection_url": target}
         except WebDriverException as exc:
@@ -402,12 +568,16 @@ def check_connection(driver, link, title: str) -> dict:
         return outcome
     finally:
         for handle in set(driver.window_handles) - handles:
-            driver.switch_to.window(handle)
-            driver.close()
+            try:
+                driver.switch_to.window(handle)
+                driver.close()
+            except NoSuchWindowException:
+                pass
         driver.switch_to.window(original_handle)
         if driver.current_url != origin:
             driver.get(origin)
             WebDriverWait(driver, 20).until(lambda d: controls(d))
+        wait_ui_ready(driver, "返回資源清單")
 
 
 def connection_state(status: str, success: bool) -> str:
@@ -441,6 +611,7 @@ def connection_note(status: str, success: bool) -> str:
     return "平台未能正常開啟。"
 
 
+@observed("分類批次")
 def check_category(driver, category: str, data: dict, output: list[dict], path: Path) -> None:
     record = data["categories"][category]
     last = record["last_completed"]
@@ -461,21 +632,39 @@ def check_category(driver, category: str, data: dict, output: list[dict], path: 
         elif page != current_page:
             go_to_page(driver, page)
             current_page = page
+        wait_ui_ready(driver, f"{category}第{position}筆定位前")
         link, title, key = item_at(driver, position)
         case = {"category": category, "position": position, "name": title,
                 "success": False, "reason": "", "status": "未檢查", "connection_state": "未檢查",
                 "connection_note": "", "connection_url": "",
                 "url": driver.current_url}
         try:
-            outcome = check_connection(driver, link, title)
+            for attempt in range(1, 4):
+                try:
+                    outcome = check_connection(driver, link, title)
+                    break
+                except BeforeClickStale:
+                    event("retry", description="點擊前清單更新", category=category,
+                          position=position, attempt=attempt)
+                    if attempt == 3:
+                        raise
+                    wait_ui_ready(driver, "重新定位資源")
+                    link, fresh_title, fresh_key = item_at(driver, position)
+                    if fresh_key != key:
+                        raise RuntimeError("清單更新後資源識別不同，停止以免點錯項目")
+                    title = fresh_title
             case.update(outcome)
             case["connection_state"] = connection_state(case["status"], case["success"])
             case["connection_note"] = connection_note(case["status"], case["success"])
             case["reason"] = "" if case["success"] else case["status"]
         except Exception as exc:
-            case["reason"] = str(exc).splitlines()[0] or "資源連線無法檢查"
+            case["reason"] = (str(exc).splitlines() or [type(exc).__name__])[0]
             case["connection_note"] = f"尚未完成連線檢查：{case['reason']}"
+            event("control_failure", category=category, position=position,
+                  error_type=type(exc).__name__)
         output.append(case)
+        event("resource_result", category=category, position=position,
+              success=case["success"], status=case["status"])
         print(f"[{'PASS' if case['success'] else 'FAIL'}] {category} 第 {position} 筆｜{title}："
               f"狀態：{case['connection_state']}（{case['status']}）｜註解：{case['connection_note']}"
               f"｜{case['connection_url'] or '未取得目的網址'}", flush=True)
@@ -493,6 +682,8 @@ def main() -> int:
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--report-json", type=Path)
+    parser.add_argument("--operation-log", type=Path, help="操作時間軸 JSONL；預設隨報告另存")
+    parser.add_argument("--progress-file", type=Path, help="使用獨立進度檔進行重現測試")
     args = parser.parse_args()
     if args.timeout < 30:
         parser.error("--timeout 至少為 30 秒")
@@ -500,36 +691,54 @@ def main() -> int:
         sys.stdout.reconfigure(errors="replace")
     results = []
     driver = None
+    operation_path = args.operation_log or (args.report_json.with_suffix(".operations.jsonl")
+        if args.report_json else Path(__file__).resolve().parents[1] / ".local" / "reports" /
+        f"{datetime.now():%Y%m%d_%H%M%S_%f}_列表操作.jsonl")
+    trace = OperationTrace(operation_path)
+    token = ACTIVE.set(trace)
+    progress_path = args.progress_file or 進度.PROGRESS_FILE
+    lock_path = progress_path.with_suffix(".lock")
+    print(f"[OBS] 操作時間軸：{operation_path}", flush=True)
     try:
-        with 進度.exclusive():
-            data = 進度.load()
+        with 進度.exclusive(lock_path):
+            data = 進度.load(progress_path)
             config = load_config(args.config)
             mode = resolve_captcha_mode(config, args.captcha_mode)
-            driver = open_page(headless=args.headless, target_url=TARGET_URL)
+            with operation("瀏覽器啟動及登入頁載入"):
+                driver = open_page(headless=args.headless, target_url=TARGET_URL)
             driver.set_page_load_timeout(args.timeout)
-            submit_login(driver, config, mode, not args.non_interactive)
+            with operation("登入"):
+                submit_login(driver, config, mode, not args.non_interactive)
             if not authenticated(driver):
                 raise RuntimeError("登入狀態未確認，停止列表檢測")
             driver.set_page_load_timeout(min(args.timeout, 30))
             for category in 進度.CATEGORIES:
                 try:
-                    check_category(driver, category, data, results, 進度.PROGRESS_FILE)
+                    check_category(driver, category, data, results, progress_path)
                 except Exception as exc:
-                    reason = str(exc).splitlines()[0] or type(exc).__name__
+                    reason = (str(exc).splitlines() or [type(exc).__name__])[0]
+                    event("category_failure", category=category, error_type=type(exc).__name__)
                     results.append({"category": category, "position": 進度.next_position(data["categories"][category]),
-                                    "name": "清單或進度檢查", "success": False, "reason": reason, "url": TARGET_URL})
+                                    "name": "清單或進度檢查", "success": False, "status": "操作未完成",
+                                    "reason": reason, "url": TARGET_URL})
                     print(f"[FAIL] {category}：{reason}", flush=True)
     except Exception as exc:
-        reason = str(exc).splitlines()[0] or type(exc).__name__
+        reason = (str(exc).splitlines() or [type(exc).__name__])[0]
         results.append({"category": "登入或進度", "position": 0, "name": "檢測準備", "success": False,
                         "reason": reason, "url": TARGET_URL})
         print(f"[FAIL] {reason}", flush=True)
     finally:
         if driver is not None:
-            driver.quit()
+            try:
+                driver.quit()
+            except WebDriverException:
+                event("browser_cleanup_error")
         if args.report_json:
             args.report_json.parent.mkdir(parents=True, exist_ok=True)
             args.report_json.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+        summary = trace.save_summary()
+        ACTIVE.reset(token)
+        print(f"[OBS] 操作統計：{json.dumps(summary['counts'], ensure_ascii=False)}", flush=True)
     return 0 if len(results) == len(進度.CATEGORIES) * PER_RUN and all(r["success"] for r in results) else 1
 
 
