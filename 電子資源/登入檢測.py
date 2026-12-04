@@ -6,7 +6,6 @@ import argparse
 from collections.abc import Callable
 import json
 from pathlib import Path
-import re
 import sys
 from urllib.parse import urlsplit
 
@@ -126,6 +125,7 @@ def prompt_captcha_dialog(image, message: str = "") -> str:
 
 def submit_login(driver, config: dict, mode: str, allow_manual_fallback: bool,
                  captcha_prompt: Callable | None = None) -> None:
+    """驗證碼只用於填寫表單；登入成功以網站實際登入狀態判定。"""
     captcha_prompt = captcha_prompt or prompt_captcha
     if mode == "manual" and not allow_manual_fallback:
         raise RuntimeError("無人值守模式不可使用手動驗證碼；請改用 Tesseract")
@@ -154,19 +154,16 @@ def submit_login(driver, config: dict, mode: str, allow_manual_fallback: bool,
                     answers = []
                     failure_reason = str(exc)
                 else:
-                    failure_reason = "驗證碼辨識未一致"
-                answer = next((value for value in answers if value and answers.count(value) >= 2), "")
-                if answer and not re.fullmatch(r"[0-9]{4}", answer):
-                    reason = "自動辨識結果需要人工確認"
-                    if not allow_manual_fallback:
-                        raise RuntimeError(f"{reason}，未送出登入；可使用主視窗的「電子資源登入測試」手動確認")
-                    answer = captcha_prompt(image, f"{reason}，請依圖片輸入。")
-                elif not answer:
+                    failure_reason = "驗證碼未取得可用辨識結果"
+                # 優先採用重複最多的結果；格式或票數不代表網站會拒絕登入。
+                candidates = [value for value in answers if value.strip()]
+                answer = max(candidates, key=candidates.count, default="")
+                if not answer:
                     if attempt < MAX_CAPTCHA_ATTEMPTS:
-                        print(f"驗證碼辨識未一致，重新取得圖片（{attempt}/{MAX_CAPTCHA_ATTEMPTS}）。", flush=True)
+                        print(f"驗證碼未取得可用辨識結果，重新取得圖片（{attempt}/{MAX_CAPTCHA_ATTEMPTS}）。", flush=True)
                         continue
                     if not allow_manual_fallback:
-                        raise RuntimeError("驗證碼多次辨識未一致，未送出登入")
+                        raise RuntimeError("驗證碼多次辨識未取得可用結果，未送出登入")
                     answer = captcha_prompt(image, f"第 {attempt} 輪自動辨識未成功（{failure_reason}），請輸入圖中的驗證碼。")
             if not answer.strip():
                 raise RuntimeError("尚未輸入電子資源驗證碼，未送出登入")

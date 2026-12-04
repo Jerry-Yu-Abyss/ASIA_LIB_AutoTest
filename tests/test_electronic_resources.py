@@ -1,10 +1,13 @@
 """電子資源登入與報告的關鍵判定。"""
 
+import json
+from pathlib import Path
+import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 from LINE通知 import run_and_notify as notify
-from 電子資源 import 登入檢測 as erm
+from 電子資源 import 列表檢測 as listing, 登入檢測 as erm
 
 
 class ElectronicResourcesTests(unittest.TestCase):
@@ -100,29 +103,102 @@ class ElectronicResourcesTests(unittest.TestCase):
                             field.send_keys.assert_not_called()
                             button.click.assert_not_called()
 
-    def test_invalid_ocr_consensus_can_be_corrected_only_in_interactive_mode(self):
-        for interactive in (True, False):
-            with self.subTest(interactive=interactive):
+    def test_ocr_format_and_consensus_do_not_prevent_site_login(self):
+        for mode in ("tesseract", "paddleocr"):
+            for answers in (["1A23"] * 3, ["123"] * 3, ["12345"] * 3,
+                            ["１２３４"] * 3, ["1A23", "1823", ""],
+                            ["", "1823", "1823"]):
+                with self.subTest(mode=mode, answers=answers):
+                    form, field, image, button = Mock(), Mock(), Mock(), Mock()
+                    form.find_elements.return_value = [button]
+                    prompt = Mock()
+                    driver = Mock(current_url=erm.TARGET_URL)
+                    driver.find_elements.return_value = []
+
+                    def accept_login():
+                        driver.current_url = "https://erm.asia.edu.tw/user/profile/"
+
+                    button.click.side_effect = accept_login
+                    with patch.object(erm, "login_form", return_value=(form, Mock(), Mock())), \
+                         patch.object(erm, "captcha_controls", return_value=(field, image)), \
+                         patch.object(erm, "tesseract_command"), \
+                         patch.object(erm, "recognize_tesseract", return_value=answers), \
+                         patch.object(erm, "recognize_paddleocr", return_value=answers):
+                        erm.submit_login(driver, {"username": "example", "password": "example"},
+                                         mode, False, prompt)
+                    prompt.assert_not_called()
+                    expected = "1823" if answers[0] == "" else answers[0]
+                    field.send_keys.assert_called_once_with(expected)
+                    button.click.assert_called_once()
+                    self.assertTrue(erm.authenticated(driver))
+
+    def test_valid_ocr_does_not_count_as_success_when_site_rejects_login(self):
+        for accepted_on_retry in (True, False):
+            with self.subTest(accepted_on_retry=accepted_on_retry):
                 form, field, image, button = Mock(), Mock(), Mock(), Mock()
                 form.find_elements.return_value = [button]
-                prompt = Mock(return_value="0123")
+                driver = Mock(current_url=erm.TARGET_URL)
+                type(driver.switch_to).alert = PropertyMock(side_effect=erm.NoAlertPresentException())
+                driver.find_elements.return_value = []
+
+                def submit():
+                    if accepted_on_retry and button.click.call_count == 2:
+                        driver.current_url = "https://erm.asia.edu.tw/user/profile/"
+
+                def check_site(condition):
+                    if not condition(driver):
+                        raise erm.TimeoutException()
+
+                button.click.side_effect = submit
                 with patch.object(erm, "login_form", return_value=(form, Mock(), Mock())), \
                      patch.object(erm, "captcha_controls", return_value=(field, image)), \
-                     patch.object(erm, "tesseract_command"), patch.object(erm, "WebDriverWait"), \
-                     patch.object(erm, "recognize_tesseract", return_value=["1A23"] * 3):
+                     patch.object(erm, "tesseract_command"), \
+                     patch.object(erm, "WebDriverWait") as wait, \
+                     patch.object(erm, "get_with_retries"), \
+                     patch.object(erm, "recognize_tesseract", return_value=["0123"] * 3):
+                    wait.return_value.until.side_effect = check_site
                     config = {"username": "example", "password": "example"}
-                    if interactive:
-                        erm.submit_login(Mock(), config, "tesseract", True, prompt)
-                        prompt.assert_called_once()
-                        self.assertIs(prompt.call_args.args[0], image)
-                        field.send_keys.assert_called_once_with("0123")
-                        button.click.assert_called_once()
+                    if accepted_on_retry:
+                        erm.submit_login(driver, config, "tesseract", False)
+                        self.assertEqual(button.click.call_count, 2)
                     else:
-                        with self.assertRaisesRegex(RuntimeError, "自動辨識結果"):
-                            erm.submit_login(Mock(), config, "tesseract", False, prompt)
-                        prompt.assert_not_called()
-                        field.send_keys.assert_not_called()
-                        button.click.assert_not_called()
+                        with self.assertRaisesRegex(RuntimeError, "登入未能確認成功"):
+                            erm.submit_login(driver, config, "tesseract", False)
+                        self.assertEqual(button.click.call_count, erm.MAX_CAPTCHA_ATTEMPTS)
+
+    def test_list_suite_runs_categories_after_site_accepts_nonstandard_captcha(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "results.json"
+            progress = Path(directory) / "progress.json"
+            driver = Mock(current_url=erm.TARGET_URL)
+            driver.find_elements.return_value = []
+            form, field, image, button = Mock(), Mock(), Mock(), Mock()
+            form.find_elements.return_value = [button]
+
+            def accept_login():
+                driver.current_url = "https://erm.asia.edu.tw/user/profile/"
+
+            def check_category(current_driver, category, _data, output, _path):
+                self.assertTrue(erm.authenticated(current_driver))
+                output.extend({"category": category, "position": position, "success": True}
+                              for position in range(1, listing.PER_RUN + 1))
+
+            button.click.side_effect = accept_login
+            with patch("sys.argv", ["列表檢測", "--non-interactive", "--report-json", str(report),
+                                    "--progress-file", str(progress)]), \
+                 patch.object(listing, "open_page", return_value=driver), \
+                 patch.object(listing, "load_config", return_value={"username": "example", "password": "example"}), \
+                 patch.object(listing, "resolve_captcha_mode", return_value="tesseract"), \
+                 patch.object(erm, "login_form", return_value=(form, Mock(), Mock())), \
+                 patch.object(erm, "captcha_controls", return_value=(field, image)), \
+                 patch.object(erm, "tesseract_command"), \
+                 patch.object(erm, "recognize_tesseract", return_value=["1A23", "1823", ""]), \
+                 patch.object(listing, "check_category", side_effect=check_category) as categories:
+                self.assertEqual(listing.main(), 0)
+            self.assertEqual([call.args[1] for call in categories.call_args_list],
+                             list(listing.進度.CATEGORIES))
+            self.assertEqual(len(json.loads(report.read_text(encoding="utf-8"))), 20)
+            driver.quit.assert_called_once()
 
     def test_report_and_url_use_electronic_resource_suite(self):
         suite = notify.ELECTRONIC_LOGIN_SUITE
