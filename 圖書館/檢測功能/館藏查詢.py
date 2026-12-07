@@ -6,10 +6,10 @@
 """亞洲大學圖書館中英文詞搜尋測試。"""
 
 import argparse
-import json
 from pathlib import Path
 import random
 import sys
+import time
 
 from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.common.by import By
@@ -22,7 +22,14 @@ from 圖書館.調用子程式.查詢共用 import (
     is_service_unavailable,
     open_page,
     print_book_indices,
+    pace_operation,
+    navigation_budget,
+    raise_if_error_page,
+    recover_search,
+    remaining_time,
+    save_report,
     show_more_results,
+    wait_after_action,
 )
 from 圖書館.調用子程式.網頁載入 import get_with_retries
 
@@ -44,12 +51,15 @@ def check_search(driver, language: str, word: str) -> dict:
         "url": "",
         "books": {},
         "errors": [],
+        "recoveries": [],
     }
     print(f"\n[{language}] 搜尋：{word}")
+    search_deadline = time.monotonic() + 90
 
-    try:
-        get_with_retries(driver, TARGET_URL)
-        search_input = WebDriverWait(driver, 20).until(
+    def prepare_search():
+        get_with_retries(driver, TARGET_URL, ready=lambda d: bool(d.find_elements(By.ID, "ss_keyword")),
+                         deadline=search_deadline)
+        search_input = WebDriverWait(driver, remaining_time(search_deadline, 20)).until(
             lambda d: d.find_element(By.ID, "ss_keyword")
         )
         search_input.clear()
@@ -58,25 +68,37 @@ def check_search(driver, language: str, word: str) -> dict:
             raise RuntimeError("搜尋框輸入內容不符")
 
         before_url = driver.current_url
-        driver.find_element(
-            By.CSS_SELECTOR, "#singalSearch input[name='searchBtn']"
-        ).click()
+        pace_operation()
+        navigation_budget(driver, search_deadline, 30)
         try:
-            WebDriverWait(driver, 20).until(
-                lambda d: d.current_url != before_url
-            )
+            wait_after_action(driver, lambda: driver.find_element(
+                By.CSS_SELECTOR, "#singalSearch input[name='searchBtn']"
+            ).click(), lambda d: d.current_url != before_url, remaining_time(search_deadline, 30))
         except TimeoutException as exc:
             raise RuntimeError("按下搜尋後未跳轉") from exc
-        if driver.current_url.endswith("/error.html"):
-            raise RuntimeError("圖書館搜尋結果頁發生錯誤（error.html）")
-
-        result["url"] = driver.current_url
-        if is_service_unavailable(driver):
-            raise RuntimeError("搜尋結果頁回傳 Service Unavailable")
-        WebDriverWait(driver, 20).until(
+        raise_if_error_page(driver)
+        WebDriverWait(driver, remaining_time(search_deadline, 20)).until(
             lambda d: d.find_elements(By.ID, "list")
         )
-        result["url"] = show_more_results(driver)
+        return show_more_results(driver, deadline=search_deadline)
+
+    def restore_results(deadline):
+        if driver.current_url == result["url"] and driver.find_elements(By.CSS_SELECTOR, RESULT_TITLE_SELECTOR):
+            return
+        try:
+            navigation_budget(driver, deadline, 15)
+            wait_after_action(driver, driver.back, lambda d: d.current_url == result["url"]
+                              and bool(d.find_elements(By.CSS_SELECTOR, RESULT_TITLE_SELECTOR)), remaining_time(deadline, 15))
+        except TimeoutException:
+            # 不依賴瀏覽器歷史中的錯誤／中繼頁；只載入已成功的結果 URL。
+            pace_operation()
+            get_with_retries(driver, result["url"], ready=lambda d: bool(d.find_elements(By.CSS_SELECTOR, RESULT_TITLE_SELECTOR)),
+                             deadline=deadline)
+            WebDriverWait(driver, remaining_time(deadline, 20)).until(lambda d: bool(d.find_elements(By.CSS_SELECTOR, RESULT_TITLE_SELECTOR)))
+        raise_if_error_page(driver)
+
+    try:
+        result["url"] = recover_search(prepare_search, result["recoveries"], deadline=search_deadline)
         result_count = len(driver.find_elements(By.CSS_SELECTOR, RESULT_TITLE_SELECTOR))
         print(f"  搜尋結果：{result_count} 筆；網址：{result['url']}")
 
@@ -88,6 +110,8 @@ def check_search(driver, language: str, word: str) -> dict:
                 continue
 
             # 詳情頁偶爾載入逾時；最多點開兩次再判定。
+            expected_name = ""
+            detail_deadline = time.monotonic() + 60
             for attempt in (1, 2):
                 try:
                     anchor = driver.find_elements(
@@ -98,6 +122,9 @@ def check_search(driver, language: str, word: str) -> dict:
                     ).strip()
                     if not book_name:
                         raise RuntimeError("書名為空")
+                    if expected_name and expected_name != book_name:
+                        raise RuntimeError("重試時書目順序已變動，停止點擊避免測錯資源")
+                    expected_name = book_name
                     result["books"][position] = {
                         "name": book_name,
                         "opened": False,
@@ -105,17 +132,21 @@ def check_search(driver, language: str, word: str) -> dict:
                     }
 
                     before_detail_url = driver.current_url
-                    anchor.click()
+                    pace_operation()
+                    navigation_budget(driver, detail_deadline, 20)
                     try:
-                        WebDriverWait(driver, 20).until(
-                            lambda d: d.current_url != before_detail_url
-                        )
+                        wait_after_action(driver, anchor.click,
+                                          lambda d: d.current_url != before_detail_url, remaining_time(detail_deadline, 20))
                     except TimeoutException as exc:
                         raise RuntimeError("點擊書目後未跳轉") from exc
                     if is_service_unavailable(driver):
                         raise RuntimeError("書目詳情頁回傳 Service Unavailable")
                     if not driver.current_url.split("?", 1)[0].endswith("/webpac/content.cfm"):
                         raise RuntimeError("未開啟書目詳情頁")
+                    # eager 導覽下網址改變不代表詳情 DOM 已可用。
+                    WebDriverWait(driver, remaining_time(detail_deadline, 15)).until(lambda d: d.execute_script(
+                        "return document.readyState !== 'loading' && !!document.body && document.body.innerText.trim().length > 0"
+                    ))
 
                     result["books"][position]["url"] = driver.current_url
                     result["books"][position]["opened"] = True
@@ -131,13 +162,12 @@ def check_search(driver, language: str, word: str) -> dict:
                         result["errors"].append(f"第 {position} 筆：{reason}")
                     else:
                         print(f"  第 {position:>2} 筆重試：{reason}")
+                        # 每次恢復前讓平台喘息，避免連續重送同一詳情請求。
+                        time.sleep(remaining_time(detail_deadline, 5))
                 finally:
-                    if driver.current_url != result["url"]:
-                        driver.back()
-                        WebDriverWait(driver, 20).until(
-                            lambda d: d.current_url == result["url"]
-                            and bool(d.find_elements(By.CSS_SELECTOR, RESULT_TITLE_SELECTOR))
-                        )
+                    # 最後一筆成功後，下個關鍵字會直接開搜尋頁，毋須再載入結果。
+                    if position != REQUIRED_POSITIONS[-1] or not result["books"].get(position, {}).get("opened"):
+                        restore_results(detail_deadline)
     except Exception as exc:
         result["errors"].append(str(exc).strip() or type(exc).__name__)
 
@@ -193,9 +223,10 @@ def main() -> int:
         print(f"[FAIL] {exc}")
         return 1
     try:
-        results = [check_search(driver, language, word) for language, word in selected]
-        if args.report_json:
-            args.report_json.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+        results = []
+        for language, word in selected:
+            results.append(check_search(driver, language, word))
+            save_report(args.report_json, results)
         return 0 if print_report(results) else 1
     finally:
         if not args.headless and not args.non_interactive and sys.stdin.isatty():

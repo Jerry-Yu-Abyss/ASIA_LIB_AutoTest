@@ -16,6 +16,12 @@ class ResourceDiagnosticTests(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertEqual(result["status"], "重新導向至登入頁")
 
+    def test_external_http_200_login_keeps_connection_success(self):
+        outcome = {"success": True, "status": "HTTP 200", "http_status": 200,
+                   "connection_url": "https://publisher.example/login/",
+                   "page_condition": "資源登入未完成"}
+        self.assertEqual(diagnostic.classify_outcome(outcome), outcome)
+
     def test_document_redirect_keeps_status_without_login_query_or_headers(self):
         entry = diagnostic.network_entry({
             "method": "Network.requestWillBeSent",

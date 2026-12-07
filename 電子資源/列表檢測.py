@@ -13,6 +13,7 @@ import time
 from urllib.parse import urlsplit
 
 from selenium.common.exceptions import (ElementClickInterceptedException, ElementNotInteractableException,
+                                        InvalidSessionIdException,
                                         NoSuchWindowException, StaleElementReferenceException,
                                         TimeoutException, WebDriverException)
 from selenium.webdriver.common.by import By
@@ -505,7 +506,7 @@ def opened_page(driver, origin: str, handles: set[str]) -> bool:
 
 
 def classify_connection_page(page: dict) -> dict:
-    """HTTP 成功只代表回應；驗證頁、空白頁與轉址中介不能算資源成功。"""
+    """目的平台回 HTTP 200 即連線成功；館內入口與轉址中介仍需等待。"""
     url = page.get("url", "")
     title = page.get("title", "").strip()
     body = page.get("body", "").strip()
@@ -530,17 +531,24 @@ def classify_connection_page(page: dict) -> dict:
                       "enter the characters seen in the image", "verify you are human",
                       "checking your browser", "performing security verification",
                       "安全驗證程序無法完成", "正在驗證您是否為真人")
-    if (page.get("captcha") or any(x in title.casefold() for x in challenge_titles)
-            or any(x in body.casefold() for x in challenge_text)):
-        return outcome("安全驗證未完成")
-    if (page.get("password") or path in ("/login", "/user/login", "/signin", "/sign-in", "/account/login")
-            or path.startswith(("/shibboleth.sso/", "/saml/", "/oauth/authorize"))):
-        return outcome("資源登入未完成")
+    challenge = (page.get("captcha") or any(x in title.casefold() for x in challenge_titles)
+                 or any(x in body.casefold() for x in challenge_text))
+    login = (page.get("password") or path in ("/login", "/user/login", "/signin", "/sign-in", "/account/login")
+             or path.startswith(("/shibboleth.sso/", "/saml/", "/oauth/authorize")))
     # DOI 是轉址入口；收到它的 HTTP 200 仍不能證明已抵達出版平台。
     host = (parts.hostname or "").casefold()
     if (host in ("doi.org", "dx.doi.org") or host.startswith(("doi-org.erm.", "dx-doi-org.erm."))
             or page.get("refresh") or title.casefold().startswith(("redirecting", "正在轉址"))):
         return outcome("認證跳轉未完成")
+    if http == 200:
+        # 連線檢測以目前目的文件的 HTTP 回應為準；保留驗證狀況供報告說明。
+        condition = ("安全驗證未完成" if challenge else "資源登入未完成" if login
+                     else "目的頁沒有可讀內容" if not body else "")
+        return {**outcome("HTTP 200", True), **({"page_condition": condition} if condition else {})}
+    if challenge:
+        return outcome("安全驗證未完成")
+    if login:
+        return outcome("資源登入未完成")
     if http >= 400:
         return outcome(f"HTTP {http}")
     if any(error.casefold() in title.casefold() for error in ERROR_TITLES):
@@ -570,10 +578,12 @@ def wait_resource_result(driver, timeout: float = AUTH_WAIT_SECONDS,
             page = driver.execute_script(RESOURCE_STATE_SCRIPT)
             now = time.monotonic()
             outcome = classify_connection_page(page)
-            # 文件重載或 SPA 的主要內容變更時重新計算，不只比較網址。
+            # 觀察紀錄保留內容變化；HTTP 200 連線判定只要求目前文件與回應安定。
             signature = (outcome["connection_url"], outcome["status"], outcome.get("http_status"),
                          page.get("title", ""), page.get("document_id"),
                          " ".join(page.get("body", "").split())[:500])
+            stable_signature = ((outcome["connection_url"], outcome.get("http_status"), page.get("document_id"))
+                                if outcome["success"] and outcome.get("http_status") == 200 else signature)
             if signature != last_signature:
                 record = {"elapsed_s": round(now-started, 3),
                           **outcome}
@@ -582,7 +592,7 @@ def wait_resource_result(driver, timeout: float = AUTH_WAIT_SECONDS,
                 event("resource_observation", **record)
                 last_signature = signature
             if outcome["success"]:
-                if signature != previous:
+                if stable_signature != previous:
                     stable_since = now
                 if (stable_since is not None and now-stable_since >= stable_seconds
                         and now-started <= timeout):
@@ -590,9 +600,9 @@ def wait_resource_result(driver, timeout: float = AUTH_WAIT_SECONDS,
                             "connection_observations": history}
             else:
                 stable_since = None
-            previous = signature
+            previous = stable_signature
         except (StaleElementReferenceException, WebDriverException) as exc:
-            if isinstance(exc, NoSuchWindowException):
+            if isinstance(exc, NoSuchWindowException) or browser_session_lost(exc):
                 raise
             # 導覽切換時 execution context 可能短暫消失，不能沿用先前的成功候選。
             stable_since = previous = None
@@ -683,9 +693,13 @@ def connection_state(status: str, success: bool) -> str:
     return "連線失敗"
 
 
-def connection_note(status: str, success: bool) -> str:
+def connection_note(status: str, success: bool, page_condition: str = "") -> str:
     """只說明平台連線結果。"""
     if success:
+        if page_condition:
+            detail = {"安全驗證未完成": "仍需安全驗證", "資源登入未完成": "仍需資源登入"}.get(
+                page_condition, page_condition)
+            return f"連線成功；{detail}。"
         return "連線成功。" if status.startswith("HTTP ") else "頁面可連線；HTTP 狀態未取得。"
     if status in ("安全驗證未完成", "資源登入未完成", "認證跳轉未完成"):
         return "已保留同一分頁等待認證，仍未進入資源內容；需人工確認，不能據此判定資源失效。"
@@ -703,8 +717,37 @@ def connection_note(status: str, success: bool) -> str:
     return "平台未能正常開啟。"
 
 
+def save_results(output: list[dict], path: Path | None) -> None:
+    """先原子保存逐筆結果，再允許進度前進；程序中斷時保留已完成資料。"""
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
+class BrowserSessionLost(RuntimeError):
+    """Chrome 已崩潰或連線中斷，禁止沿用失效工作階段操作後續分類。"""
+
+
+def browser_session_lost(exc: Exception) -> bool:
+    for _ in range(10):
+        if (isinstance(exc, (BrowserSessionLost, InvalidSessionIdException))
+                or isinstance(exc, WebDriverException) and any(token in str(exc).casefold() for token in (
+                    "disconnected", "chrome not reachable", "invalid session id", "tab crashed",
+                    "session deleted", "not connected to devtools"))):
+            return True
+        cause = exc.__cause__ or exc.__context__
+        if cause is None:
+            break
+        exc = cause
+    return False
+
+
 @observed("分類批次")
-def check_category(driver, category: str, data: dict, output: list[dict], path: Path) -> None:
+def check_category(driver, category: str, data: dict, output: list[dict], path: Path,
+                   report_path: Path | None = None) -> None:
     record = data["categories"][category]
     last = record["last_completed"]
     total = prepare(driver, category, last or 1)
@@ -730,6 +773,7 @@ def check_category(driver, category: str, data: dict, output: list[dict], path: 
                 "success": False, "reason": "", "status": "未檢查", "connection_state": "未檢查",
                 "connection_note": "", "connection_url": "",
                 "url": driver.current_url}
+        session_error = None
         try:
             for attempt in range(1, 4):
                 try:
@@ -747,19 +791,24 @@ def check_category(driver, category: str, data: dict, output: list[dict], path: 
                     title = fresh_title
             case.update(outcome)
             case["connection_state"] = connection_state(case["status"], case["success"])
-            case["connection_note"] = connection_note(case["status"], case["success"])
+            case["connection_note"] = connection_note(case["status"], case["success"], case.get("page_condition", ""))
             case["reason"] = "" if case["success"] else case["status"]
         except Exception as exc:
             case["reason"] = (str(exc).splitlines() or [type(exc).__name__])[0]
             case["connection_note"] = f"尚未完成連線檢查：{case['reason']}"
             event("control_failure", category=category, position=position,
                   error_type=type(exc).__name__)
+            if browser_session_lost(exc):
+                session_error = exc
         output.append(case)
+        save_results(output, report_path)
         event("resource_result", category=category, position=position,
               success=case["success"], status=case["status"])
         print(f"[{'PASS' if case['success'] else 'FAIL'}] {category} 第 {position} 筆｜{title}："
               f"狀態：{case['connection_state']}（{case['status']}）｜註解：{case['connection_note']}"
               f"｜{case['connection_url'] or '未取得目的網址'}", flush=True)
+        if session_error is not None:
+            raise BrowserSessionLost("瀏覽器工作階段已中斷，停止後續操作並保留目前進度") from session_error
         if case["status"] == "未檢查":
             # 找不到連線入口或無法完成操作時保留該筆；已取得連線失敗狀態則記錄並接續。
             break
@@ -806,31 +855,38 @@ def main() -> int:
             driver.set_page_load_timeout(min(args.timeout, 30))
             for category in 進度.CATEGORIES:
                 try:
-                    check_category(driver, category, data, results, progress_path)
+                    check_category(driver, category, data, results, progress_path, args.report_json)
                 except Exception as exc:
                     reason = (str(exc).splitlines() or [type(exc).__name__])[0]
                     event("category_failure", category=category, error_type=type(exc).__name__)
                     results.append({"category": category, "position": 進度.next_position(data["categories"][category]),
                                     "name": "清單或進度檢查", "success": False, "status": "操作未完成",
                                     "reason": reason, "url": TARGET_URL})
+                    save_results(results, args.report_json)
                     print(f"[FAIL] {category}：{reason}", flush=True)
+                    if browser_session_lost(exc):
+                        break
     except Exception as exc:
         reason = (str(exc).splitlines() or [type(exc).__name__])[0]
         results.append({"category": "登入或進度", "position": 0, "name": "檢測準備", "success": False,
                         "reason": reason, "url": TARGET_URL})
         print(f"[FAIL] {reason}", flush=True)
     finally:
-        if driver is not None:
+        try:
+            save_results(results, args.report_json)
+        finally:
             try:
-                driver.quit()
-            except WebDriverException:
-                event("browser_cleanup_error")
-        if args.report_json:
-            args.report_json.parent.mkdir(parents=True, exist_ok=True)
-            args.report_json.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-        summary = trace.save_summary()
-        ACTIVE.reset(token)
-        print(f"[OBS] 操作統計：{json.dumps(summary['counts'], ensure_ascii=False)}", flush=True)
+                if driver is not None:
+                    try:
+                        driver.quit()
+                    except WebDriverException:
+                        event("browser_cleanup_error")
+            finally:
+                try:
+                    summary = trace.save_summary()
+                    print(f"[OBS] 操作統計：{json.dumps(summary['counts'], ensure_ascii=False)}", flush=True)
+                finally:
+                    ACTIVE.reset(token)
     return 0 if len(results) == len(進度.CATEGORIES) * PER_RUN and all(r["success"] for r in results) else 1
 
 

@@ -8,10 +8,9 @@ from unittest.mock import Mock, patch
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
-from selenium.common.exceptions import WebDriverException
+from selenium.common.exceptions import InvalidSessionIdException, WebDriverException
 
 from 電子資源 import 列表檢測 as listing
-from LINE通知 import run_and_notify as notify
 
 
 def page(**changes):
@@ -21,20 +20,32 @@ def page(**changes):
 
 
 class ResourceAuthenticationTests(unittest.TestCase):
-    def test_challenge_login_blank_and_doi_are_not_resources(self):
-        cases = [page(title="Client Challenge", body=""),
-                 page(body="Enter the characters seen in the image below:"),
-                 page(title="請稍候...", status=403), page(password=True),
+    def test_internal_and_redirect_pages_are_not_resource_responses(self):
+        cases = [page(title="請稍候...", status=403),
                  page(url="https://erm.asia.edu.tw:8443/login/?token=secret"),
                  page(url="https://dx-doi-org.erm.asia.edu.tw:8443/10.1000/123"),
-                 page(url="https://publisher.example/login/"),
-                 page(body=""), page(ready="interactive"), page(status=404)]
+                 page(url="https://doi.org/10.1000/123"), page(refresh=True),
+                 page(title="Redirecting to publisher"), page(status=404)]
         for state in cases:
             with self.subTest(state=state):
                 result = listing.classify_connection_page(state)
                 self.assertFalse(result["success"])
                 self.assertNotIn("private", str(result))
                 self.assertNotIn("secret", str(result))
+
+    def test_http_200_response_passes_and_retains_page_condition(self):
+        cases = [(page(title="Client Challenge", body=""), "安全驗證未完成"),
+                 (page(body="Enter the characters seen in the image below:"), "安全驗證未完成"),
+                 (page(password=True), "資源登入未完成"),
+                 (page(url="https://publisher.example/login/"), "資源登入未完成"),
+                 (page(body=""), "目的頁沒有可讀內容"), (page(ready="interactive"), None)]
+        for state, condition in cases:
+            with self.subTest(state=state):
+                result = listing.classify_connection_page(state)
+                self.assertTrue(result["success"])
+                self.assertEqual(result["status"], "HTTP 200")
+                self.assertEqual(result.get("page_condition"), condition)
+                self.assertNotIn("private", str(result))
 
     def run_wait(self, states, timeout=2, stable=0.4):
         elapsed = [0.0]
@@ -64,11 +75,19 @@ class ResourceAuthenticationTests(unittest.TestCase):
         self.assertGreaterEqual(result["authentication_wait_s"], 0.8)
         self.assertEqual(result["connection_observations"][0]["http_status"], 403)
 
-    def test_http_200_captcha_stays_unconfirmed_at_deadline(self):
+    def test_http_200_captcha_passes_without_waiting_for_authentication_deadline(self):
         result = self.run_wait([page(title="Client Challenge", body="Answer CAPTCHA")], timeout=1)
-        self.assertFalse(result["success"])
-        self.assertEqual(result["status"], "安全驗證未完成")
+        self.assertTrue(result["success"])
+        self.assertEqual(result["status"], "HTTP 200")
+        self.assertEqual(result["page_condition"], "安全驗證未完成")
         self.assertEqual(result["http_status"], 200)
+        self.assertLess(result["authentication_wait_s"], 1)
+
+    def test_changing_challenge_text_does_not_invalidate_current_http_200(self):
+        result = self.run_wait([page(title="Client Challenge", body=f"Checking {i}") for i in range(10)],
+                               timeout=1)
+        self.assertTrue(result["success"])
+        self.assertLess(result["authentication_wait_s"], 1)
 
     def test_reload_or_navigation_error_resets_success_stability(self):
         for interrupt in (page(document_id=2), WebDriverException("execution context destroyed")):
@@ -77,21 +96,30 @@ class ResourceAuthenticationTests(unittest.TestCase):
                 self.assertFalse(result["success"])
                 self.assertEqual(result["status"], "目的頁未穩定")
 
-    def test_new_challenge_resets_apparent_success(self):
-        result = self.run_wait([page(), page(title="Client Challenge")], timeout=1)
+    def test_new_403_challenge_does_not_reuse_previous_http_200(self):
+        result = self.run_wait([page(), page(title="Client Challenge", status=403)], timeout=1)
         self.assertFalse(result["success"])
         self.assertEqual(result["status"], "安全驗證未完成")
+        self.assertEqual(result["http_status"], 403)
 
     def test_plain_403_remains_http_failure_after_wait(self):
         result = self.run_wait([page(title="Forbidden", status=403)], timeout=1)
         self.assertFalse(result["success"])
         self.assertEqual(result["status"], "HTTP 403")
 
-    def test_line_report_calls_challenge_unconfirmed_not_connection_success(self):
+    def test_lost_browser_session_stops_waiting_immediately(self):
+        driver = Mock()
+        driver.execute_script.side_effect = InvalidSessionIdException("invalid session id")
+        with patch.object(listing.time, "sleep") as sleep:
+            with self.assertRaises(InvalidSessionIdException):
+                listing.wait_resource_result(driver)
+        sleep.assert_not_called()
+
+    def test_challenge_is_connection_success_with_authentication_note(self):
         result = listing.classify_connection_page(page(title="Client Challenge"))
-        self.assertEqual(listing.connection_state(result["status"], False), "認證未完成")
-        self.assertIn("人工確認", notify.connection_comment(result))
-        self.assertEqual(notify.connection_comment(result), "HTTP 200 (安全驗證未完成，需人工確認)")
+        self.assertEqual(listing.connection_state(result["status"], result["success"]), "可連線")
+        self.assertEqual(listing.connection_note(result["status"], result["success"], result["page_condition"]),
+                         "連線成功；仍需安全驗證。")
 
 
 @unittest.skipUnless(os.environ.get("RUN_BROWSER_TESTS") == "1", "以 RUN_BROWSER_TESTS=1 啟用 Chrome 回歸")
@@ -148,12 +176,13 @@ class ResourceAuthenticationBrowserTests(unittest.TestCase):
         self.assertGreaterEqual(result["authentication_wait_s"], 4)
         self.assertEqual(self.driver.window_handles, handles)
 
-    def test_real_http_200_captcha_is_not_success(self):
+    def test_real_http_200_captcha_is_connection_success(self):
         self.driver.get(self.base+"/captcha")
         result = listing.wait_resource_result(self.driver, timeout=0.6, stable_seconds=0.2)
-        self.assertFalse(result["success"])
+        self.assertTrue(result["success"])
         self.assertEqual(result["http_status"], 200)
-        self.assertEqual(result["status"], "安全驗證未完成")
+        self.assertEqual(result["status"], "HTTP 200")
+        self.assertEqual(result["page_condition"], "安全驗證未完成")
 
     def test_shared_browser_reports_actual_chrome_version_in_header_and_javascript(self):
         driver = listing.open_page(headless=True, target_url=self.base)

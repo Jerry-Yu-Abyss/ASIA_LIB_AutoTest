@@ -1,6 +1,7 @@
 """電子資源逐批接續及順序變更時的保護。"""
 
 from pathlib import Path
+import json
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -153,6 +154,70 @@ class ResourceProgressTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "檢查點不同"):
                     listing.check_category(Mock(), "電子書", data, [], path)
             self.assertEqual(進度.load(path)["categories"]["電子書"]["last_completed"], 1)
+
+    def test_completed_result_is_saved_before_progress_and_survives_interruption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, report = Path(directory) / "progress.json", Path(directory) / "report.json"
+            data, output = 進度.initial(), []
+            original_advance = 進度.advance
+            def advance(*args, **kwargs):
+                saved = json.loads(report.read_text(encoding="utf-8"))
+                self.assertEqual(saved[-1]["position"], args[2])
+                self.assertTrue(saved[-1]["success"])
+                return original_advance(*args, **kwargs)
+            with patch.object(listing, "prepare", return_value=200), \
+                 patch.object(listing, "configured", return_value=True), \
+                 patch.object(listing, "item_at", side_effect=lambda _, pos: (Mock(), f"條目{pos}", f"{pos:064x}")), \
+                 patch.object(listing, "check_connection", side_effect=[
+                     {"success": True, "status": "HTTP 200"}, KeyboardInterrupt()]), \
+                 patch.object(進度, "advance", side_effect=advance):
+                with self.assertRaises(KeyboardInterrupt):
+                    listing.check_category(Mock(current_url="https://erm.asia.edu.tw/er/browse/"),
+                                           "資料庫", data, output, path, report)
+            self.assertEqual(len(json.loads(report.read_text(encoding="utf-8"))), 1)
+            self.assertEqual(進度.load(path)["categories"]["資料庫"]["last_completed"], 1)
+
+    def test_browser_crash_saves_uncompleted_result_and_stops_batch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path, report = Path(directory) / "progress.json", Path(directory) / "report.json"
+            output = []
+            with patch.object(listing, "prepare", return_value=200), \
+                 patch.object(listing, "configured", return_value=True), \
+                 patch.object(listing, "item_at", return_value=(Mock(), "條目", "a" * 64)), \
+                 patch.object(listing, "check_connection", side_effect=WebDriverException("disconnected: tab crashed")) as check:
+                with self.assertRaises(listing.BrowserSessionLost):
+                    listing.check_category(Mock(current_url="https://erm.asia.edu.tw/er/browse/"),
+                                           "資料庫", 進度.initial(), output, path, report)
+            self.assertEqual(check.call_count, 1)
+            self.assertEqual(json.loads(report.read_text(encoding="utf-8"))[0]["status"], "未檢查")
+            self.assertEqual(進度.load(path)["categories"]["資料庫"]["last_completed"], 0)
+
+    def test_main_cleanup_survives_result_or_summary_save_failure(self):
+        for failing_save in ("results", "summary"):
+            with self.subTest(failing_save=failing_save), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                trace = listing.OperationTrace(root / "operations.jsonl")
+                previous_trace = listing.ACTIVE.get()
+                driver = Mock()
+                save_summary = trace.save_summary
+                with patch.object(listing.sys, "argv", ["列表檢測", "--report-json", str(root / "report.json"),
+                                                       "--progress-file", str(root / "progress.json")]), \
+                     patch.object(listing, "OperationTrace", return_value=trace), \
+                     patch.object(listing, "load_config", return_value={}), \
+                     patch.object(listing, "resolve_captcha_mode", return_value="tesseract"), \
+                     patch.object(listing, "open_page", return_value=driver), \
+                     patch.object(listing, "submit_login"), patch.object(listing, "authenticated", return_value=True), \
+                     patch.object(listing, "check_category"), \
+                     patch.object(listing, "save_results", side_effect=OSError("results disk failure")
+                                  if failing_save == "results" else None), \
+                     patch.object(trace, "save_summary", side_effect=OSError("summary disk failure")
+                                  if failing_save == "summary" else save_summary) as summary, \
+                     patch("builtins.print"):
+                    with self.assertRaisesRegex(OSError, "disk failure"):
+                        listing.main()
+                driver.quit.assert_called_once_with()
+                summary.assert_called_once_with()
+                self.assertIs(listing.ACTIVE.get(), previous_trace)
 
     def test_missing_access_link_is_reported_and_retried_next_run(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -178,10 +178,13 @@ class ElectronicResourcesTests(unittest.TestCase):
             def accept_login():
                 driver.current_url = "https://erm.asia.edu.tw/user/profile/"
 
-            def check_category(current_driver, category, _data, output, _path):
+            def check_category(current_driver, category, _data, output, _path, report_path=None):
                 self.assertTrue(erm.authenticated(current_driver))
+                self.assertEqual(report_path, report)
                 output.extend({"category": category, "position": position, "success": True}
                               for position in range(1, listing.PER_RUN + 1))
+                listing.save_results(output, report_path)
+                self.assertEqual(json.loads(report.read_text(encoding="utf-8")), output)
 
             button.click.side_effect = accept_login
             with patch("sys.argv", ["列表檢測", "--non-interactive", "--report-json", str(report),

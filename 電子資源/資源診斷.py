@@ -17,7 +17,7 @@ from 圖書館.調用子程式.查詢共用 import open_page
 from 電子資源.登入檢測 import TARGET_URL, authenticated, submit_login
 from 電子資源.列表檢測 import (CATEGORY_PATHS, PER_PAGE, check_connection, identity,
                             item_at, open_category, prepare, read_total, select_controls,
-                            visible_resources, go_to_page)
+                            visible_resources, go_to_page, same_site)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,10 +51,13 @@ def matching_title(title: str, query: str) -> bool:
 
 
 def classify_outcome(outcome: dict) -> dict:
-    """登入頁可能回 HTTP 200，不能算成書籍平台連線成功。"""
+    """與列表檢測一致：外部平台的 HTTP 200 登入頁也算連線成功。"""
     result = dict(outcome)
-    path = urlsplit(result.get("connection_url", "")).path.rstrip("/").casefold()
-    if path in ("/login", "/user/login", "/signin", "/sign-in"):
+    url = result.get("connection_url", "")
+    path = urlsplit(url).path.rstrip("/").casefold()
+    is_http_200 = result.get("http_status") == 200 or result.get("status") == "HTTP 200"
+    if (path in ("/login", "/user/login", "/signin", "/sign-in")
+            and (same_site(url) or not is_http_200)):
         result.update(success=False, status="重新導向至登入頁")
     return result
 

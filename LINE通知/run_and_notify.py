@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -9,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 from threading import Event, Timer
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -34,9 +36,62 @@ SUITE_REPORT_LABELS = dict(zip((suite[0] for suite in SUITES),
                               (("1", "關鍵字"), ("2", "網路書店推薦"), ("3", "我的書房"),
                                ("4", "新書輪播"), ("5", "資源列表"))))
 ELECTRONIC_LOGIN_SUITE = ("電子資源登入", "登入檢測.py", "https://erm.asia.edu.tw/user/login/")
-SUITE_RUNTIME_LIMITS = {"館藏查詢": 240, "網路書店推薦": 480, "我的書房": 300, "新書輪播": 180,
+SUITE_RUNTIME_LIMITS = {"館藏查詢": 720, "網路書店推薦": 1080, "我的書房": 300, "新書輪播": 180,
                         "電子資源列表": 1800}
 DEFAULT_TIMEOUT = 180
+
+
+@contextmanager
+def execution_lock(path: Path):
+    """跨 GUI、命令列及排程互斥；程序退出後由作業系統釋放。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as file:
+        if path.stat().st_size == 0:
+            file.write(b"0")
+            file.flush()
+        file.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("已有檢測正在執行，請待該次完成後再啟動，避免同時查詢增加平台負載") from exc
+        try:
+            yield
+        finally:
+            file.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+
+
+def save_combined_report(path: Path, runs: list[dict]) -> None:
+    """每項完成即保存；中斷或寫入失敗仍保留前一次完整 JSON。"""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".tmp",
+                                         prefix="report_", dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            json.dump(runs, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def suite_runtime_limit(name: str, timeout: int) -> int:
+    if name == "網路書店推薦":
+        # 中英文查詢各共用 timeout；另留六筆詳情及登入、啟動的有界預算。
+        return max(SUITE_RUNTIME_LIMITS[name], 2 * timeout + 720)
+    if name in ("我的書房", "電子資源列表"):
+        return max(SUITE_RUNTIME_LIMITS[name], 2 * timeout + 120)
+    return SUITE_RUNTIME_LIMITS[name]
 
 def load_line_config(path: Path = LINE_CONFIG, *, broadcast: bool = False) -> tuple[str, str | None]:
     settings = {}
@@ -99,7 +154,11 @@ def connection_comment(item: dict) -> str:
     """以狀態加簡短註解呈現結果，不改變原檢測判定。"""
     status = short(item.get("status") or "未取得狀態", 80)
     if item.get("success"):
-        return f"{status} (連線成功)" if status.startswith("HTTP ") else "HTTP 狀態未取得 (頁面已載入)"
+        conditions = {"安全驗證未完成": "仍需安全驗證", "資源登入未完成": "仍需資源登入",
+                      "目的頁沒有可讀內容": "目的頁沒有可讀內容"}
+        condition = conditions.get(item.get("page_condition"))
+        note = f"連線成功；{condition}" if condition else "連線成功"
+        return f"{status} ({note})" if status.startswith("HTTP ") else "HTTP 狀態未取得 (頁面已載入)"
     http = item.get("http_status")
     if (status in ("安全驗證未完成", "資源登入未完成", "認證跳轉未完成")
             and isinstance(http, (int, float)) and 100 <= http <= 599):
@@ -212,11 +271,11 @@ def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     connection_error = False
+    timed_out = Event()
     try:
         with subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, encoding="utf-8", errors="replace", bufsize=1) as process:
-            timed_out = Event()
             def stop_on_timeout() -> None:
                 if process.poll() is None:
                     timed_out.set()
@@ -253,6 +312,12 @@ def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
     except (OSError, ValueError):
         data = None
     cases = normalize(name, data, code, fallback)
+    if timed_out.is_set() and data is not None:
+        # 部分報告可保留通過項目，但不能把尚未測完的項目當成整批完成。
+        cases = [case for case in cases if case["name"] != "程式結束狀態"]
+        cases.append({"suite": name, "name": "檢測未完成", "passed": False,
+                      "reason": f"執行超過 {max_runtime} 秒；已完成結果已保留，其餘項目未完成",
+                      "url": fallback})
     if data is None and connection_error:
         cases[0]["reason"] = "圖書館網站連線逾時，請稍後再試或檢查網路"
     elif data is None and log.exists():
@@ -366,21 +431,29 @@ def main() -> int:
             print("LINE 測試訊息已群發。" if args.broadcast else "LINE 測試訊息已送出。")
             return 0
         REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        # 各視窗與排程共用一把作業系統鎖，意外結束也不會留下假鎖。
+        with execution_lock(ROOT / ".local" / "檢測執行.lock"):
+            return run_tests(args)
+    except (OSError, RuntimeError) as exc:
+        print(f"[FAIL] {exc}", file=sys.stderr)
+        return 2
+
+
+def run_tests(args) -> int:
+    """持鎖後依序檢測，任何後續中斷都保留先前完成的彙整報告。"""
+    try:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         runs = []
+        combined = REPORT_DIR / f"{stamp}_完整報告.json"
         selected_suites = [suite for suite in SUITES if args.only is None or suite[0] == args.only]
         for suite in selected_suites:
-            runtime_limit = args.max_runtime or max(
-                SUITE_RUNTIME_LIMITS[suite[0]], 2 * args.timeout + 120 if suite[0] in
-                ("網路書店推薦", "我的書房", "電子資源列表") else 0
-            )
+            runtime_limit = args.max_runtime or suite_runtime_limit(suite[0], args.timeout)
             print(f"正在執行：{suite[0]}（最多 {runtime_limit} 秒）...", flush=True)
             code, cases, log = run_suite(suite, args.seed, args.timeout, runtime_limit, stamp, args.headless)
             runs.append({"name": suite[0], "code": code, "cases": cases})
+            save_combined_report(combined, runs)
             print(f"{suite[0]}：{'通過' if code == 0 else '失敗'}；紀錄：{log}", flush=True)
         messages = build_messages(runs, datetime.now().astimezone())
-        combined = REPORT_DIR / f"{stamp}_完整報告.json"
-        combined.write_text(json.dumps(runs, ensure_ascii=False, indent=2), encoding="utf-8")
         for message in messages:
             print("\n" + message)
         print(f"\n完整報告：{combined}")
@@ -391,7 +464,7 @@ def main() -> int:
             send_line_messages(*credentials, messages, broadcast=args.broadcast)
             print("LINE 三則測試結果已群發。" if args.broadcast else "LINE 三則測試結果已送出。")
         return int(any(run["code"] != 0 or any(not c["passed"] for c in run["cases"]) for run in runs))
-    except RuntimeError as exc:
+    except (OSError, RuntimeError) as exc:
         print(f"[FAIL] {exc}", file=sys.stderr)
         return 2
 

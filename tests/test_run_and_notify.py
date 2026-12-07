@@ -57,6 +57,7 @@ class LineRunnerTests(unittest.TestCase):
 
     def test_only_one_suite_still_sends_three_line_messages(self):
         with tempfile.TemporaryDirectory() as directory, \
+             patch.object(notify, "ROOT", Path(directory)), \
              patch.object(notify, "REPORT_DIR", Path(directory)), \
              patch.object(notify, "load_line_config", return_value=("token", USER_ID)), \
              patch.object(notify, "run_suite", return_value=(
@@ -206,6 +207,7 @@ class LineRunnerTests(unittest.TestCase):
 
     def test_all_suites_continue_after_failure_with_individual_limits(self):
         with tempfile.TemporaryDirectory() as directory, \
+             patch.object(notify, "ROOT", Path(directory)), \
              patch.object(notify, "REPORT_DIR", Path(directory)), \
              patch.object(notify, "run_suite") as run, \
              patch.object(sys, "argv", ["run_and_notify.py", "--no-line"]), \
@@ -221,13 +223,14 @@ class LineRunnerTests(unittest.TestCase):
             self.assertEqual(notify.main(), 1)
             self.assertEqual(run.call_count, 5)
             self.assertEqual([call.args[3] for call in run.call_args_list],
-                             [240, 480, 480, 180, 1800])
+                             [720, 1080, 480, 180, 1800])
             combined = list(Path(directory).glob("*_完整報告.json"))
             self.assertEqual(len(combined), 1)
             self.assertEqual(len(json.loads(combined[0].read_text(encoding="utf-8"))), 5)
 
     def test_bad_line_config_still_keeps_complete_local_report(self):
         with tempfile.TemporaryDirectory() as directory, \
+             patch.object(notify, "ROOT", Path(directory)), \
              patch.object(notify, "REPORT_DIR", Path(directory)), \
              patch.object(notify, "run_suite") as run, \
              patch.object(notify, "load_line_config", side_effect=RuntimeError("LINE 設定錯誤")), \
