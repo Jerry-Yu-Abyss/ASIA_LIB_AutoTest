@@ -25,6 +25,9 @@ FUNCTIONS = {"圖書館": tuple(suite[0] for suite in TEST_SUITES if not suite[0
              "電子資源": tuple(suite[0] for suite in TEST_SUITES if suite[0].startswith("電子資源"))}
 SUITES = ("全部", *FUNCTIONS["圖書館"], *FUNCTIONS["電子資源"])
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# 發布新版本時一併更新；此處記錄版本更新時間，而非視窗啟動時間。
+APP_VERSION = "版1"
+VERSION_UPDATED_AT = "2026-12-07 16:50:41"
 
 
 def build_command(suite: str, send_line: bool, show_browser: bool, line_test: bool = False,
@@ -60,7 +63,13 @@ class TestWindow:
 
         frame = ttk.Frame(self.root, padding=16)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text="圖書館與電子資源自動檢測", font=("Microsoft JhengHei UI", 18, "bold")).pack(anchor="w")
+        header = ttk.Frame(frame)
+        header.pack(fill="x")
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text="圖書館與電子資源自動檢測",
+                  font=("Microsoft JhengHei UI", 18, "bold")).grid(row=0, column=0, sticky="nw")
+        ttk.Label(header, text=f"最新版本記錄：{APP_VERSION}\n{VERSION_UPDATED_AT}\n台北時間（UTC+8）",
+                  justify="right", anchor="e").grid(row=0, column=1, sticky="ne", padx=(12, 0))
         ttk.Label(frame, text="選擇檢測項目後按「開始檢測」；進度會顯示在下方。").pack(anchor="w", pady=(4, 16))
 
         choices = ttk.Frame(frame)
