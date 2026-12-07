@@ -395,7 +395,8 @@ def build_messages(runs: list[dict], when: datetime) -> list[str]:
         "一 圖書館 | 測試摘要",
         f"時間：{when.astimezone(TAIPEI_TIMEZONE).strftime('%Y-%m-%d %H:%M')}",
         f"整體：{sum(suite_passed)}/{len(runs)} 項通過",
-        *(f"{SUITE_REPORT_LABELS[run['name']][0]} {SUITE_REPORT_LABELS[run['name']][1]}{'✅' if passed else '❌'}"
+        *(f"{SUITE_REPORT_LABELS[run['name']][0]} {'ERM' if run['name'] == '電子資源列表' else 'iNspire'}"
+          f"{SUITE_REPORT_LABELS[run['name']][1]}{'✅' if passed else '❌'}"
           for run, passed in zip(runs, suite_passed)),
     ])
     return [summary, detail_message("二 未通過明細", failed),
