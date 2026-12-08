@@ -134,10 +134,10 @@ def print_book_indices(driver: webdriver.Chrome) -> list[int]:
 
 
 def open_page(headless: bool = False, target_url: str = TARGET_URL,
-              capture_network: bool = False) -> webdriver.Chrome:
+              capture_network: bool = False, page_load_strategy: str = "eager") -> webdriver.Chrome:
     options = Options()
-    # DOM 就緒後由各功能等待實際內容，避免廣告／圖片使 click/get 卡在 load。
-    options.page_load_strategy = "eager"
+    # 預設等待 DOM；電子資源使用 none，由各功能自行確認實際內容與連線狀態。
+    options.page_load_strategy = page_load_strategy
     if capture_network:
         options.set_capability("goog:loggingPrefs", {"performance": "ALL", "browser": "ALL"})
     if headless:

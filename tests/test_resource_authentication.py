@@ -20,16 +20,36 @@ def page(**changes):
 
 
 class ResourceAuthenticationTests(unittest.TestCase):
-    def test_internal_and_redirect_pages_are_not_resource_responses(self):
+    def test_non_200_redirects_and_internal_list_are_not_success(self):
         cases = [page(title="請稍候...", status=403),
-                 page(url="https://erm.asia.edu.tw:8443/login/?token=secret"),
-                 page(url="https://dx-doi-org.erm.asia.edu.tw:8443/10.1000/123"),
-                 page(url="https://doi.org/10.1000/123"), page(refresh=True),
-                 page(title="Redirecting to publisher"), page(status=404)]
+                 page(url="https://erm.asia.edu.tw/er/browse/db/"), page(status=404)]
+        for status in (0, 302, 403, 503):
+            cases.extend([page(url="https://erm.asia.edu.tw:8443/login/?token=secret", status=status),
+                          page(url="https://doi.org/10.1000/123", status=status),
+                          page(refresh=True, status=status),
+                          page(title="Redirecting to publisher", status=status)])
         for state in cases:
             with self.subTest(state=state):
                 result = listing.classify_connection_page(state)
                 self.assertFalse(result["success"])
+                self.assertNotIn("private", str(result))
+                self.assertNotIn("secret", str(result))
+
+    def test_http_200_authentication_redirect_is_success_with_manual_note(self):
+        states = [page(url="https://erm.asia.edu.tw:8443/login/?token=secret"),
+                  page(url="https://erm.asia.edu.tw/er/geter/123/"),
+                  page(url="https://dx-doi-org.erm.asia.edu.tw:8443/10.1000/123"),
+                  page(url="https://doi.org/10.1000/123"), page(refresh=True),
+                  page(title="Redirecting to publisher")]
+        for state in states:
+            with self.subTest(state=state):
+                result = self.run_wait([state])
+                self.assertTrue(result["success"])
+                self.assertEqual(result["status"], "HTTP 200")
+                self.assertEqual(result["page_condition"], "認證跳轉未完成")
+                self.assertEqual(listing.connection_state(result["status"], result["success"]), "可連線")
+                self.assertEqual(listing.connection_note(result["status"], result["success"], result["page_condition"]),
+                                 "連線成功；認證跳轉未完成，需人工確認。")
                 self.assertNotIn("private", str(result))
                 self.assertNotIn("secret", str(result))
 
@@ -47,7 +67,7 @@ class ResourceAuthenticationTests(unittest.TestCase):
                 self.assertEqual(result.get("page_condition"), condition)
                 self.assertNotIn("private", str(result))
 
-    def run_wait(self, states, timeout=2, stable=0.4):
+    def run_wait(self, states, timeout=2, stable=0.4, expected_reloads=0):
         elapsed = [0.0]
         driver = Mock()
         snapshots = iter(states)
@@ -65,6 +85,7 @@ class ResourceAuthenticationTests(unittest.TestCase):
         driver.get.assert_not_called()
         driver.refresh.assert_not_called()
         driver.close.assert_not_called()
+        self.assertEqual(driver.execute_cdp_cmd.call_count, expected_reloads)
         return result
 
     def test_403_can_finish_authentication_without_reclick_or_reload(self):
@@ -96,6 +117,19 @@ class ResourceAuthenticationTests(unittest.TestCase):
                 self.assertFalse(result["success"])
                 self.assertEqual(result["status"], "目的頁未穩定")
 
+    def test_confirmed_200_redirect_survives_subsequent_read_timeouts(self):
+        result = self.run_wait([page(url="https://erm.asia.edu.tw/er/geter/123/"),
+                                listing.TimeoutException("script timed out")], timeout=0.7, stable=0.6)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["http_status"], 200)
+        self.assertEqual(result["page_condition"], "認證跳轉未完成")
+
+    def test_new_503_clears_confirmed_200_redirect(self):
+        result = self.run_wait([page(url="https://erm.asia.edu.tw/er/geter/123/"),
+                                page(status=503)], timeout=0.7, stable=0.6)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["http_status"], 503)
+
     def test_new_403_challenge_does_not_reuse_previous_http_200(self):
         result = self.run_wait([page(), page(title="Client Challenge", status=403)], timeout=1)
         self.assertFalse(result["success"])
@@ -106,6 +140,30 @@ class ResourceAuthenticationTests(unittest.TestCase):
         result = self.run_wait([page(title="Forbidden", status=403)], timeout=1)
         self.assertFalse(result["success"])
         self.assertEqual(result["status"], "HTTP 403")
+
+    def test_temporary_503_reloads_destination_once_and_requires_new_200(self):
+        elapsed = [0.0]
+        driver = Mock()
+        state = [page(status=503)]
+        driver.execute_script.side_effect = lambda _script: state[0]
+        def reload(command, params):
+            self.assertEqual((command, params), ("Page.reload", {"ignoreCache": True}))
+            state[0] = page(document_id=2)
+        driver.execute_cdp_cmd.side_effect = reload
+        with patch.object(listing.time, "monotonic", side_effect=lambda: elapsed[0]), \
+             patch.object(listing.time, "sleep", side_effect=lambda s: elapsed.__setitem__(0, elapsed[0]+s)), \
+             patch.object(listing, "SERVICE_RETRY_SECONDS", 0.2):
+            result = listing.wait_resource_result(driver, timeout=2, stable_seconds=0.4)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["http_status"], 200)
+        self.assertEqual([r["http_status"] for r in result["connection_observations"]], [503, 200])
+        driver.execute_cdp_cmd.assert_called_once()
+
+    def test_persistent_503_stays_failed_after_single_reload(self):
+        with patch.object(listing, "SERVICE_RETRY_SECONDS", 0.2):
+            result = self.run_wait([page(status=503)], timeout=2, expected_reloads=1)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["http_status"], 503)
 
     def test_lost_browser_session_stops_waiting_immediately(self):
         driver = Mock()
@@ -143,6 +201,18 @@ class ResourceAuthenticationBrowserTests(unittest.TestCase):
                         body = '<title>Forbidden</title><body>Authentication cookie required'
                 elif self.path == "/captcha":
                     body = '<title>Client Challenge</title><body>Enter the characters seen in the image below:'
+                elif self.path == "/redirect":
+                    body = '<title>Redirecting to publisher</title><body>Authentication redirect pending'
+                elif self.path == "/slow-resource":
+                    body = '<title>Book title</title><body>Book details<script src="/slow.js"></script>'
+                elif self.path == "/slow.js":
+                    import time
+                    time.sleep(2)
+                    body = ''
+                elif self.path == "/temporary-unavailable":
+                    self.server.service_attempts += 1
+                    status = 503 if self.server.service_attempts == 1 else 200
+                    body = '<title>Service</title><body>Service response'
                 else:
                     body = '<title>List</title><body><a id="resource" target="_blank" href="/login">Book title</a>'
                 self.send_response(status)
@@ -152,9 +222,11 @@ class ResourceAuthenticationBrowserTests(unittest.TestCase):
             def log_message(self, *_args):
                 pass
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.server.service_attempts = 0
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
         options = Options()
+        options.page_load_strategy = "none"
         options.add_argument("--headless=new")
         cls.driver = webdriver.Chrome(options=options)
         cls.base = f"http://127.0.0.1:{cls.server.server_port}"
@@ -183,6 +255,32 @@ class ResourceAuthenticationBrowserTests(unittest.TestCase):
         self.assertEqual(result["http_status"], 200)
         self.assertEqual(result["status"], "HTTP 200")
         self.assertEqual(result["page_condition"], "安全驗證未完成")
+
+    def test_real_http_200_pending_redirect_is_connection_success(self):
+        self.driver.get(self.base+"/redirect")
+        result = listing.wait_resource_result(self.driver, timeout=0.6, stable_seconds=0.2)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["http_status"], 200)
+        self.assertEqual(result["status"], "HTTP 200")
+        self.assertEqual(result["page_condition"], "認證跳轉未完成")
+
+    def test_pending_dom_does_not_block_reading_http_200_response(self):
+        import time
+        started = time.monotonic()
+        self.driver.get(self.base+"/slow-resource")
+        result = listing.wait_resource_result(self.driver, timeout=1, stable_seconds=0.2)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["http_status"], 200)
+        self.assertLess(time.monotonic()-started, 1.5)
+
+    def test_real_503_recovers_with_one_reload(self):
+        self.server.service_attempts = 0
+        self.driver.get(self.base+"/temporary-unavailable")
+        with patch.object(listing, "SERVICE_RETRY_SECONDS", 0.2):
+            result = listing.wait_resource_result(self.driver, timeout=3, stable_seconds=0.2)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["http_status"], 200)
+        self.assertEqual(self.server.service_attempts, 2)
 
     def test_shared_browser_reports_actual_chrome_version_in_header_and_javascript(self):
         driver = listing.open_page(headless=True, target_url=self.base)

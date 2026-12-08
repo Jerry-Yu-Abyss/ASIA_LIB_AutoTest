@@ -44,6 +44,7 @@ UI_QUIET_MS = 400
 POLL_SECONDS = 0.2
 AUTH_WAIT_SECONDS = 45
 RESOURCE_STABLE_SECONDS = 3
+SERVICE_RETRY_SECONDS = 5
 
 RESOURCE_STATE_SCRIPT = """
 const n=performance.getEntriesByType('navigation')[0];
@@ -448,20 +449,25 @@ def go_to_page(driver, page: int) -> None:
     if field.get_attribute("value") == str(page):
         return
     before = identity(visible_resources(driver)[0])[1]
-    field.clear()
+    # 網站以 change 事件查詢；clear() 會先送出空白頁碼，造成兩次查詢競態。
+    # 全選後直接覆寫，讓 Enter 失焦時只提交一次完整頁碼。
     with click_event("送出頁碼", "keyboard"):
-        field.send_keys(str(page), Keys.ENTER)
+        field.send_keys(Keys.CONTROL, "a", Keys.NULL, str(page), Keys.ENTER)
+    wait_ui_ready(driver, f"第{page}頁載入")
+    def page_loaded(current):
+        try:
+            resources = visible_resources(current)
+            total = read_total(current)
+            return (resources and total is not None
+                    and page_input(current).get_attribute("value") == str(page)
+                    and identity(resources[0])[1] != before
+                    and len(resources) == min(max(total - (page - 1) * PER_PAGE, 0), PER_PAGE))
+        except StaleElementReferenceException:
+            return False
     try:
-        WebDriverWait(driver, 20).until(lambda d: visible_resources(d)
-            and identity(visible_resources(d)[0])[1] != before
-            and read_total(d) is not None
-            and len(visible_resources(d)) == min(max(read_total(d) - (page - 1) * PER_PAGE, 0), PER_PAGE))
+        WebDriverWait(driver, 20, poll_frequency=POLL_SECONDS).until(page_loaded)
     except TimeoutException:
         raise RuntimeError(f"無法確認已切換到第 {page} 頁") from None
-    field = page_input(driver)
-    if field.get_attribute("value") != str(page):
-        raise RuntimeError(f"頁碼沒有停在第 {page} 頁")
-    wait_ui_ready(driver, f"第{page}頁載入")
     validate_page(driver)
 
 
@@ -506,7 +512,7 @@ def opened_page(driver, origin: str, handles: set[str]) -> bool:
 
 
 def classify_connection_page(page: dict) -> dict:
-    """目的平台回 HTTP 200 即連線成功；館內入口與轉址中介仍需等待。"""
+    """HTTP 200 計為連線成功；認證跳轉未完成時保留人工確認註記。"""
     url = page.get("url", "")
     title = page.get("title", "").strip()
     body = page.get("body", "").strip()
@@ -515,6 +521,8 @@ def classify_connection_page(page: dict) -> dict:
     result = {"success": False, "status": "目的頁尚未完成載入",
               "connection_url": clean_url(url), "http_status": http}
     def outcome(status, success=False):
+        if status == "認證跳轉未完成" and http == 200:
+            return {**result, "status": "HTTP 200", "success": True, "page_condition": status}
         return {**result, "status": status, "success": success}
     if page.get("browser_error") or url.startswith("chrome-error://"):
         return outcome("瀏覽器連線錯誤")
@@ -535,7 +543,7 @@ def classify_connection_page(page: dict) -> dict:
                  or any(x in body.casefold() for x in challenge_text))
     login = (page.get("password") or path in ("/login", "/user/login", "/signin", "/sign-in", "/account/login")
              or path.startswith(("/shibboleth.sso/", "/saml/", "/oauth/authorize")))
-    # DOI 是轉址入口；收到它的 HTTP 200 仍不能證明已抵達出版平台。
+    # DOI 與明確轉址頁保留認證註記；HTTP 200 仍依連線成功計算。
     host = (parts.hostname or "").casefold()
     if (host in ("doi.org", "dx.doi.org") or host.startswith(("doi-org.erm.", "dx-doi-org.erm."))
             or page.get("refresh") or title.casefold().startswith(("redirecting", "正在轉址"))):
@@ -566,18 +574,23 @@ def connection_result(driver) -> dict:
 
 def wait_resource_result(driver, timeout: float = AUTH_WAIT_SECONDS,
                          stable_seconds: float = RESOURCE_STABLE_SECONDS) -> dict:
-    """保留同一分頁及 Cookie 等待跳轉，不重送請求；成功頁必須持續安定。"""
+    """保留同一分頁等待跳轉；暫時 503 重載一次，已確認的認證 200 保留註記。"""
     started = time.monotonic()
     stable_since = None
     previous = None
     history = []
     last_signature = None
+    service_error_since = None
+    retry_count = 0
+    pending_redirect = None
     outcome = {"success": False, "status": "目的頁尚未完成載入", "connection_url": ""}
     while True:
         try:
             page = driver.execute_script(RESOURCE_STATE_SCRIPT)
             now = time.monotonic()
             outcome = classify_connection_page(page)
+            pending_redirect = (outcome if outcome.get("http_status") == 200
+                                and outcome.get("page_condition") == "認證跳轉未完成" else None)
             # 觀察紀錄保留內容變化；HTTP 200 連線判定只要求目前文件與回應安定。
             signature = (outcome["connection_url"], outcome["status"], outcome.get("http_status"),
                          page.get("title", ""), page.get("document_id"),
@@ -600,6 +613,20 @@ def wait_resource_result(driver, timeout: float = AUTH_WAIT_SECONDS,
                             "connection_observations": history}
             else:
                 stable_since = None
+            if outcome["status"] == "HTTP 503":
+                if service_error_since is None:
+                    service_error_since = now
+                if (retry_count == 0 and now-service_error_since >= SERVICE_RETRY_SECONDS
+                        and timeout-(now-started) > stable_seconds + SERVICE_RETRY_SECONDS):
+                    # 暫時服務錯誤只重載同一目的頁一次，不重點館內入口。
+                    retry_count += 1
+                    event("resource_retry", status="HTTP 503", attempt=retry_count,
+                          url=outcome["connection_url"])
+                    driver.execute_cdp_cmd("Page.reload", {"ignoreCache": True})
+                    stable_since = previous = None
+                    continue
+            else:
+                service_error_since = None
             previous = stable_signature
         except (StaleElementReferenceException, WebDriverException) as exc:
             if isinstance(exc, NoSuchWindowException) or browser_session_lost(exc):
@@ -610,7 +637,11 @@ def wait_resource_result(driver, timeout: float = AUTH_WAIT_SECONDS,
                        "connection_url": outcome["connection_url"]}
         remaining = timeout - (time.monotonic()-started)
         if remaining <= 0:
-            if outcome["success"]:
+            if pending_redirect is not None:
+                # 已實際取得認證入口 HTTP 200；後續讀取逾時不能推翻該連線結果。
+                # 若已讀到新的回應（例如 403／503），上方會清除這個候選。
+                outcome = pending_redirect
+            elif outcome["success"]:
                 outcome = {**outcome, "success": False, "status": "目的頁未穩定"}
             event("resource_wait_timeout", status=outcome["status"],
                   url=outcome["connection_url"], duration_s=round(time.monotonic()-started, 3))
@@ -697,7 +728,8 @@ def connection_note(status: str, success: bool, page_condition: str = "") -> str
     """只說明平台連線結果。"""
     if success:
         if page_condition:
-            detail = {"安全驗證未完成": "仍需安全驗證", "資源登入未完成": "仍需資源登入"}.get(
+            detail = {"安全驗證未完成": "仍需安全驗證", "資源登入未完成": "仍需資源登入",
+                      "認證跳轉未完成": "認證跳轉未完成，需人工確認"}.get(
                 page_condition, page_condition)
             return f"連線成功；{detail}。"
         return "連線成功。" if status.startswith("HTTP ") else "頁面可連線；HTTP 狀態未取得。"
@@ -846,13 +878,15 @@ def main() -> int:
             config = load_config(args.config)
             mode = resolve_captcha_mode(config, args.captcha_mode)
             with operation("瀏覽器啟動及登入頁載入"):
-                driver = open_page(headless=args.headless, target_url=TARGET_URL)
+                driver = open_page(headless=args.headless, target_url=TARGET_URL,
+                                   page_load_strategy="none")
             driver.set_page_load_timeout(args.timeout)
             with operation("登入"):
                 submit_login(driver, config, mode, not args.non_interactive)
             if not authenticated(driver):
                 raise RuntimeError("登入狀態未確認，停止列表檢測")
             driver.set_page_load_timeout(min(args.timeout, 30))
+            driver.set_script_timeout(2)
             for category in 進度.CATEGORIES:
                 try:
                     check_category(driver, category, data, results, progress_path, args.report_json)

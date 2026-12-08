@@ -1,6 +1,7 @@
 """清單更新競態、重試安全性及真實瀏覽器等待的回歸測試。"""
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -8,6 +9,7 @@ import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
@@ -65,7 +67,37 @@ class BrowserReadinessTests(unittest.TestCase):
     def setUpClass(cls):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
-                if self.path == "/er/slow":
+                if self.path.startswith("/er/page?"):
+                    page = parse_qs(urlsplit(self.path).query).get("page", [""])[0]
+                    # clear() 的空白查詢晚回來，重現覆蓋正確分頁內容的競態。
+                    time.sleep(0.8 if not page else 0.15)
+                    body = json.dumps({"page": int(page or 1)}).encode()
+                elif self.path == "/pagination":
+                    body = b"""<!doctype html><html><body>
+                    <span id="search-count">233</span>
+                    <div id="page_header" class="change-page"><input type="number" value="1"></div>
+                    <div id="content-list"></div>
+                    <div id="page_footer"><div class="change-page"><input type="number" value="1"></div></div>
+                    <script>
+                    window.submissions=[];
+                    function render(page){
+                      const start=(page-1)*100+1,end=Math.min(page*100,233);
+                      document.querySelector('#content-list').innerHTML=Array.from(
+                        {length:end-start+1},(_,i)=>`<a class="link-main" href="#${start+i}">Resource ${start+i}</a>`).join('<br>');
+                    }
+                    render(1);
+                    for(const input of document.querySelectorAll('.change-page input')){
+                      input.addEventListener('change',()=>{
+                        const page=input.value;submissions.push(page);
+                        document.querySelectorAll('.change-page input').forEach(e=>e.value=page);
+                        fetch('/er/page?page='+page).then(r=>r.json()).then(data=>render(data.page));
+                      });
+                      input.addEventListener('keydown',event=>{
+                        if(event.key==='Enter'){event.preventDefault();input.blur();}
+                      });
+                    }
+                    </script></body></html>"""
+                elif self.path == "/er/slow":
                     time.sleep(0.8)
                     body = b"updated"
                 else:
@@ -136,6 +168,34 @@ class BrowserReadinessTests(unittest.TestCase):
         self.driver.execute_script("window.scrollTo({top:2000,behavior:'instant'})")
         listing.click_fresh(self.driver, "//*[@class='nav-item']//a[@id='category']", "電子期刊導覽列")
         self.assertTrue(self.driver.current_url.endswith("#category-done"))
+
+    def test_pagination_submits_once_and_reads_correct_page_after_hundred(self):
+        self.driver.get(f"http://127.0.0.1:{self.server.server_port}/pagination")
+        for page, first, count in ((2, 101, 100), (3, 201, 33), (1, 1, 100)):
+            with self.subTest(page=page):
+                listing.go_to_page(self.driver, page)
+                resources = listing.visible_resources(self.driver)
+                self.assertEqual(len(resources), count)
+                self.assertEqual(resources[0].text, f"Resource {first}")
+                self.assertEqual(listing.page_input(self.driver).get_attribute("value"), str(page))
+        self.assertEqual(self.driver.execute_script("return submissions"), ["2", "3", "1"])
+
+    def test_pagination_does_not_accept_new_input_value_with_old_list(self):
+        self.driver.get(f"http://127.0.0.1:{self.server.server_port}/pagination")
+        self.driver.execute_script("""
+          document.querySelectorAll('.change-page input').forEach(input=>{
+            const clone=input.cloneNode();input.replaceWith(clone);
+            clone.addEventListener('keydown',event=>{
+              if(event.key==='Enter'){event.preventDefault();clone.blur();}
+            });
+          });
+        """)
+        original_wait = listing.WebDriverWait
+        with patch.object(listing, "WebDriverWait", side_effect=lambda d, timeout, **kwargs:
+                          original_wait(d, min(timeout, 1), **kwargs)):
+            with self.assertRaisesRegex(RuntimeError, "無法確認已切換到第 2 頁"):
+                listing.go_to_page(self.driver, 2)
+        self.assertEqual(listing.visible_resources(self.driver)[0].text, "Resource 1")
 
 
 if __name__ == "__main__":

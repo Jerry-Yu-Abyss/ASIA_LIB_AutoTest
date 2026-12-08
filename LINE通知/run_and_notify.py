@@ -155,6 +155,7 @@ def connection_comment(item: dict) -> str:
     status = short(item.get("status") or "未取得狀態", 80)
     if item.get("success"):
         conditions = {"安全驗證未完成": "仍需安全驗證", "資源登入未完成": "仍需資源登入",
+                      "認證跳轉未完成": "認證跳轉未完成，需人工確認",
                       "目的頁沒有可讀內容": "目的頁沒有可讀內容"}
         condition = conditions.get(item.get("page_condition"))
         note = f"連線成功；{condition}" if condition else "連線成功"

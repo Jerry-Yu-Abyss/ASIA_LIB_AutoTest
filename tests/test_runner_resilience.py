@@ -144,6 +144,7 @@ class RunnerResilienceTests(unittest.TestCase):
         conditions = {
             "安全驗證未完成": "仍需安全驗證",
             "資源登入未完成": "仍需資源登入",
+            "認證跳轉未完成": "認證跳轉未完成，需人工確認",
             "目的頁沒有可讀內容": "目的頁沒有可讀內容",
         }
         for condition, note in conditions.items():
