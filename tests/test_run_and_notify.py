@@ -75,8 +75,8 @@ class LineRunnerTests(unittest.TestCase):
         messages = send.call_args.args[2]
         self.assertEqual(len(messages), 3)
         self.assertIn("整體：0/1 項通過", messages[0])
-        self.assertIn("4 iNspire新書輪播❌", messages[0])
-        self.assertNotIn("1 iNspire關鍵字", messages[0])
+        self.assertIn("1-4 iNspire新書輪播❌", messages[0])
+        self.assertNotIn("1-1 iNspire關鍵字", messages[0])
         self.assertIn("缺圖", messages[1])
 
     def test_load_config_from_local_file(self):
@@ -324,7 +324,7 @@ class LineRunnerTests(unittest.TestCase):
         messages = notify.build_messages([{"name": "館藏查詢", "code": 0, "cases": cases}], datetime.now(timezone.utc))
         self.assertEqual(len(messages), 3)
         self.assertIn("整體：1/1 項通過", messages[0])
-        self.assertIn("1 iNspire關鍵字✅", messages[0])
+        self.assertIn("1-1 iNspire關鍵字✅", messages[0])
         self.assertIn("[通過] 第 1 筆｜書名：未取得", messages[2])
         self.assertNotIn("分類號：", "\n".join(messages))
         self.assertNotIn("https://", "\n".join(messages))
@@ -348,7 +348,7 @@ class LineRunnerTests(unittest.TestCase):
         self.assertEqual(len(summary.splitlines()), 7)
         self.assertIn("整體：2/4 項通過", summary)
         self.assertEqual(summary.splitlines()[3:],
-                         ["1 iNspire關鍵字❌", "2 iNspire網路書店推薦✅", "3 iNspire我的書房❌", "4 iNspire新書輪播✅"])
+                         ["1-1 iNspire關鍵字❌", "1-2 iNspire網路書店推薦✅", "1-3 iNspire我的書房❌", "1-4 iNspire新書輪播✅"])
         self.assertNotIn("分類號", "\n".join(messages))
 
     def test_summary_uses_requested_taipei_format(self):
@@ -360,8 +360,8 @@ class LineRunnerTests(unittest.TestCase):
                      "name": "登入診斷", "passed": False, "reason": "未能確認成功"}]})
         messages = notify.build_messages(runs, datetime(2026, 12, 7, 8, 59, tzinfo=timezone.utc))
         self.assertEqual(messages[0], "一 圖書館 | 測試摘要\n時間：2026-12-07 16:59\n"
-                                     "整體：5/5 項通過\n1 iNspire關鍵字✅\n2 iNspire網路書店推薦✅\n"
-                                     "3 iNspire我的書房✅\n4 iNspire新書輪播✅\n5 ERM資源列表✅")
+                                     "整體：5/5 項通過\n1-1 iNspire關鍵字✅\n1-2 iNspire網路書店推薦✅\n"
+                                     "1-3 iNspire我的書房✅\n1-4 iNspire新書輪播✅\n2-1 ERM資源列表✅")
         self.assertNotIn("電子資源登入", "\n".join(messages))
 
     def test_opened_book_passes_and_omits_legacy_classification(self):
@@ -442,8 +442,8 @@ class LineRunnerTests(unittest.TestCase):
                                               (catalog, bookstore, shelf, covers, resources))]
         summary, failed, passed = notify.build_messages(runs, datetime(2026, 11, 30, 7, 5, tzinfo=timezone.utc))
         self.assertEqual(summary, "一 圖書館 | 測試摘要\n時間：2026-11-30 15:05\n"
-                                  "整體：3/5 項通過\n1 iNspire關鍵字✅\n2 iNspire網路書店推薦❌\n"
-                                  "3 iNspire我的書房✅\n4 iNspire新書輪播✅\n5 ERM資源列表❌")
+                                  "整體：3/5 項通過\n1-1 iNspire關鍵字✅\n1-2 iNspire網路書店推薦❌\n"
+                                  "1-3 iNspire我的書房✅\n1-4 iNspire新書輪播✅\n2-1 ERM資源列表❌")
         self.assertTrue(failed.startswith("二 未通過明細\n\n1 ❌【網路書店推薦】1 筆"))
         self.assertIn("1-1 英文 health", failed)
         self.assertIn("英文 health\n第 1 筆｜書名：Health 1\n原因：", failed)

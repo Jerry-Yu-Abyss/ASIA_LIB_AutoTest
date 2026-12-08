@@ -33,8 +33,8 @@ SUITES = (
     ("電子資源列表", "列表檢測.py", "https://erm.asia.edu.tw/user/login/"),
 )
 SUITE_REPORT_LABELS = dict(zip((suite[0] for suite in SUITES),
-                              (("1", "關鍵字"), ("2", "網路書店推薦"), ("3", "我的書房"),
-                               ("4", "新書輪播"), ("5", "資源列表"))))
+                              (("1-1", "關鍵字"), ("1-2", "網路書店推薦"), ("1-3", "我的書房"),
+                               ("1-4", "新書輪播"), ("2-1", "資源列表"))))
 ELECTRONIC_LOGIN_SUITE = ("電子資源登入", "登入檢測.py", "https://erm.asia.edu.tw/user/login/")
 SUITE_RUNTIME_LIMITS = {"館藏查詢": 720, "網路書店推薦": 1080, "我的書房": 300, "新書輪播": 180,
                         "電子資源列表": 1800}
