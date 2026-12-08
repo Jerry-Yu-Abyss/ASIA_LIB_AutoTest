@@ -23,7 +23,7 @@ from selenium.webdriver.support.ui import Select, WebDriverWait
 from 圖書館.調用子程式.帳號登入 import DEFAULT_CONFIG, load_config, resolve_captcha_mode
 from 圖書館.調用子程式.查詢共用 import open_page
 from 電子資源.登入檢測 import HOST, TARGET_URL, authenticated, submit_login
-from 電子資源 import 進度
+from 電子資源 import 進度, 錯誤清單
 from 電子資源.操作觀測 import ACTIVE, OperationTrace, clean_url, click_event, event, observed, operation
 
 
@@ -801,7 +801,7 @@ def check_category(driver, category: str, data: dict, output: list[dict], path: 
             current_page = page
         wait_ui_ready(driver, f"{category}第{position}筆定位前")
         link, title, key = item_at(driver, position)
-        case = {"category": category, "position": position, "name": title,
+        case = {"category": category, "position": position, "name": title, "resource_key": key,
                 "success": False, "reason": "", "status": "未檢查", "connection_state": "未檢查",
                 "connection_note": "", "connection_url": "",
                 "url": driver.current_url}
@@ -868,6 +868,8 @@ def main() -> int:
         if args.report_json else Path(__file__).resolve().parents[1] / ".local" / "reports" /
         f"{datetime.now():%Y%m%d_%H%M%S_%f}_列表操作.jsonl")
     trace = OperationTrace(operation_path)
+    error_batch = args.report_json.stem if args.report_json else operation_path.stem
+    checked_at = datetime.now(錯誤清單.TAIPEI).isoformat(timespec="seconds")
     token = ACTIVE.set(trace)
     progress_path = args.progress_file or 進度.PROGRESS_FILE
     lock_path = progress_path.with_suffix(".lock")
@@ -908,6 +910,10 @@ def main() -> int:
     finally:
         try:
             save_results(results, args.report_json)
+            錯誤清單.update(results, error_batch, checked_at=checked_at,
+                          source=str(args.report_json.relative_to(進度.ROOT))
+                          if args.report_json and args.report_json.is_relative_to(進度.ROOT)
+                          else (args.report_json.name if args.report_json else ""))
         finally:
             try:
                 if driver is not None:

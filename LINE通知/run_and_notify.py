@@ -17,6 +17,10 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from 電子資源 import 錯誤清單
+
 LINE_CONFIG = ROOT / "config" / "line.local.json"
 REPORT_DIR = ROOT / ".local" / "reports"
 LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
@@ -312,6 +316,12 @@ def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
         data = json.loads(report.read_text(encoding="utf-8")) if report.exists() else None
     except (OSError, ValueError):
         data = None
+    if name == "電子資源列表" and isinstance(data, list):
+        # 子程序被執行上限終止時，仍將已保存的逐筆結果更新至清單。
+        # 正常結束時沿用相同批次，避免重複累計。
+        checked_at = datetime.fromtimestamp(report.stat().st_mtime, TAIPEI_TIMEZONE).isoformat(timespec="seconds")
+        錯誤清單.update(data, report.stem, checked_at=checked_at,
+                      source=str(report.relative_to(ROOT)))
     cases = normalize(name, data, code, fallback)
     if timed_out.is_set() and data is not None:
         # 部分報告可保留通過項目，但不能把尚未測完的項目當成整批完成。
