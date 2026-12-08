@@ -26,8 +26,8 @@ FUNCTIONS = {"圖書館": tuple(suite[0] for suite in TEST_SUITES if not suite[0
 SUITES = ("全部", *FUNCTIONS["圖書館"], *FUNCTIONS["電子資源"])
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # 發布新版本時一併更新；此處記錄版本更新時間，而非視窗啟動時間。
-APP_VERSION = "版1"
-VERSION_UPDATED_AT = "2026-12-07 16:50:41"
+APP_VERSION = "版2"
+VERSION_UPDATED_AT = "2026-12-08 14:52:06"
 
 
 def build_command(suite: str, send_line: bool, show_browser: bool, line_test: bool = False,
