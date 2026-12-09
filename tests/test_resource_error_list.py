@@ -68,6 +68,18 @@ class ErrorListTests(unittest.TestCase):
         self.assertEqual(self.rows()[0]["資源識別碼"], "key-a")
         self.assertEqual(self.rows()[0]["追蹤狀態"], "已恢復")
 
+    def test_http_200_verification_is_tracked_as_manual_testing_instead_of_recovery(self):
+        self.update([self.item()])
+        self.update([self.item(success=True, status="HTTP 200", http_status=200,
+                               reason="", page_condition="安全驗證未完成")],
+                    "two", "2026-12-09T14:00:00+08:00")
+        row = self.rows()[0]
+        self.assertEqual(row["追蹤狀態"], "待確認")
+        self.assertEqual(row["最近檢測結果"], "需要人工測試")
+        self.assertEqual(row["錯誤狀態"], "需要人工測試")
+        self.assertEqual(row["連線註解"], "需要人工測試")
+        self.assertEqual(row["HTTP狀態"], "200")
+
     def test_atomic_write_failure_preserves_existing_csv(self):
         self.update([self.item()])
         before = (self.directory / "資料庫.csv").read_bytes()

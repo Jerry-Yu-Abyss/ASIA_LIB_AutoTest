@@ -44,7 +44,8 @@ class SafeRetryTests(unittest.TestCase):
 
     def test_relocation_to_different_resource_stops_without_click_or_progress(self):
         result, data, calls = self.run_batch([listing.BeforeClickStale()], ["a", "b"])
-        self.assertIn("資源識別不同", result[0]["reason"])
+        self.assertEqual(result[0]["reason"], "需要人工測試")
+        self.assertIn("資源識別不同", result[0]["original_reason"])
         self.assertEqual(data["categories"]["資料庫"]["last_completed"], 0)
         self.assertEqual(calls, 1)
 

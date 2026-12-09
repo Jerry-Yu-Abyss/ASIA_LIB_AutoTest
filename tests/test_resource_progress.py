@@ -189,7 +189,10 @@ class ResourceProgressTests(unittest.TestCase):
                     listing.check_category(Mock(current_url="https://erm.asia.edu.tw/er/browse/"),
                                            "資料庫", 進度.initial(), output, path, report)
             self.assertEqual(check.call_count, 1)
-            self.assertEqual(json.loads(report.read_text(encoding="utf-8"))[0]["status"], "未檢查")
+            saved = json.loads(report.read_text(encoding="utf-8"))[0]
+            self.assertEqual(saved["status"], "需要人工測試")
+            self.assertEqual(saved["original_status"], "未檢查")
+            self.assertIn("tab crashed", saved["original_reason"])
             self.assertEqual(進度.load(path)["categories"]["資料庫"]["last_completed"], 0)
 
     def test_main_cleanup_survives_result_or_summary_save_failure(self):
@@ -231,7 +234,9 @@ class ResourceProgressTests(unittest.TestCase):
                                        "網路資源", data, output, path)
             self.assertEqual(len(output), 1)
             self.assertFalse(output[0]["success"])
-            self.assertEqual(output[0]["status"], "未檢查")
+            self.assertEqual(output[0]["status"], "需要人工測試")
+            self.assertEqual(output[0]["original_status"], "未檢查")
+            self.assertEqual(output[0]["original_reason"], "找不到資源入口")
             self.assertEqual(進度.load(path)["categories"]["網路資源"]["last_completed"], 0)
 
     def test_http_failure_is_recorded_and_batch_continues(self):
@@ -327,7 +332,8 @@ class ResourceProgressTests(unittest.TestCase):
         self.assertEqual(listing.connection_result(driver)["status"], "HTTP 404")
         self.assertFalse(listing.connection_result(driver)["success"])
         page["url"] = "chrome-error://chromewebdata/"
-        self.assertEqual(listing.connection_result(driver)["status"], "瀏覽器連線錯誤")
+        self.assertEqual(listing.connection_result(driver)["status"], "需要人工測試")
+        self.assertEqual(listing.connection_result(driver)["original_status"], "瀏覽器連線錯誤")
 
     def test_http_200_note_is_connection_only(self):
         self.assertEqual(listing.connection_note("HTTP 200", True), "連線成功。")
@@ -337,8 +343,8 @@ class ResourceProgressTests(unittest.TestCase):
         self.assertIn("HTTP 狀態未取得", listing.connection_note("頁面已載入（HTTP 狀態不可得）", True))
         self.assertEqual(listing.connection_state("HTTP 403", False), "拒絕存取")
         self.assertEqual(listing.connection_state("HTTP 404", False), "資源不存在")
-        self.assertEqual(listing.connection_state("HTTP 429", False), "請求受限")
-        self.assertIn("降低檢測頻率", listing.connection_note("HTTP 429", False))
+        self.assertEqual(listing.connection_state("HTTP 429", False), "需要人工測試")
+        self.assertEqual(listing.connection_note("HTTP 429", False), "需要人工測試")
 
     def test_connection_clicks_only_the_selected_link_main(self):
         driver = Mock(current_url="https://erm.asia.edu.tw/er/browse/db/",
@@ -358,7 +364,8 @@ class ResourceProgressTests(unittest.TestCase):
         link.get_attribute.return_value = "https://platform.example/resource?token=private"
         link.click.side_effect = WebDriverException("net::ERR_CONNECTION_REFUSED")
         result = listing.check_connection(driver, link, "資料庫名稱")
-        self.assertEqual(result["status"], "瀏覽器連線錯誤：ERR_CONNECTION_REFUSED")
+        self.assertEqual(result["status"], "需要人工測試")
+        self.assertEqual(result["original_status"], "瀏覽器連線錯誤：ERR_CONNECTION_REFUSED")
         self.assertFalse(result["success"])
         self.assertEqual(result["connection_url"], "https://platform.example/resource")
 
@@ -404,11 +411,11 @@ class ResourceProgressTests(unittest.TestCase):
         for status, note, expected in (
             ("HTTP 403", "", "HTTP 403 (拒絕存取)"),
             ("HTTP 503", "", "HTTP 503 (服務暫時無法使用)"),
-            ("平台連線逾時", "", "平台連線逾時 (等待平台回應逾時)"),
-            ("瀏覽器連線錯誤：ERR_CONNECTION_REFUSED", "", "瀏覽器連線錯誤：ERR_CONNECTION_REFUSED (目的伺服器拒絕連線)"),
-            ("HTTP 200", "重新導向至登入頁", "HTTP 200 (重新導向至登入頁)"),
+            ("平台連線逾時", "", "需要人工測試"),
+            ("瀏覽器連線錯誤：ERR_CONNECTION_REFUSED", "", "需要人工測試"),
+            ("HTTP 200", "重新導向至登入頁", "需要人工測試"),
             ("HTTP 200", "連線成功。", "HTTP 200 (頁面未正常開啟)"),
-            ("未檢查", "找不到資源入口", "未檢查 (找不到資源入口)"),
+            ("未檢查", "找不到資源入口", "需要人工測試"),
         ):
             with self.subTest(status=status, note=note):
                 failed = notify.normalize("電子資源列表", [{"category": "資料庫", "position": 1,

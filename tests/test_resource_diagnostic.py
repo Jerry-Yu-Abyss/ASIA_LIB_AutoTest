@@ -8,13 +8,23 @@ from 電子資源 import 資源診斷 as diagnostic
 
 
 class ResourceDiagnosticTests(unittest.TestCase):
+    def test_verification_outcome_requires_manual_testing_even_on_http_200_login(self):
+        result = diagnostic.classify_outcome({
+            "success": True, "status": "HTTP 200", "http_status": 200,
+            "connection_url": "https://erm.asia.edu.tw/login/",
+            "page_condition": "安全驗證未完成"})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["status"], "需要人工測試")
+        self.assertEqual(result["http_status"], 200)
+
     def test_http_200_login_is_not_platform_success(self):
         result = diagnostic.classify_outcome({
             "success": True, "status": "HTTP 200",
             "connection_url": "https://erm.asia.edu.tw/login/",
         })
         self.assertFalse(result["success"])
-        self.assertEqual(result["status"], "重新導向至登入頁")
+        self.assertEqual(result["status"], "需要人工測試")
+        self.assertEqual(result["original_status"], "重新導向至登入頁")
 
     def test_external_http_200_login_keeps_connection_success(self):
         outcome = {"success": True, "status": "HTTP 200", "http_status": 200,

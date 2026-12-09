@@ -24,6 +24,7 @@ from 圖書館.調用子程式.帳號登入 import DEFAULT_CONFIG, load_config, 
 from 圖書館.調用子程式.查詢共用 import open_page
 from 電子資源.登入檢測 import HOST, TARGET_URL, authenticated, submit_login
 from 電子資源 import 進度, 錯誤清單
+from 電子資源.連線結果 import MANUAL_TEST, has_verification_message, manual_test_required, normalize_manual_result
 from 電子資源.操作觀測 import ACTIVE, OperationTrace, clean_url, click_event, event, observed, operation
 
 
@@ -42,7 +43,7 @@ ERROR_TITLES = ("無法連上", "無法存取", "找不到網頁", "This site ca
 
 UI_QUIET_MS = 400
 POLL_SECONDS = 0.2
-AUTH_WAIT_SECONDS = 45
+AUTH_WAIT_SECONDS = 100
 RESOURCE_STABLE_SECONDS = 3
 SERVICE_RETRY_SECONDS = 5
 
@@ -512,7 +513,7 @@ def opened_page(driver, origin: str, handles: set[str]) -> bool:
 
 
 def classify_connection_page(page: dict) -> dict:
-    """HTTP 200 計為連線成功；認證跳轉未完成時保留人工確認註記。"""
+    """驗證受阻優先回報人工測試，其餘頁面依 HTTP 回應判斷連線。"""
     url = page.get("url", "")
     title = page.get("title", "").strip()
     body = page.get("body", "").strip()
@@ -521,40 +522,36 @@ def classify_connection_page(page: dict) -> dict:
     result = {"success": False, "status": "目的頁尚未完成載入",
               "connection_url": clean_url(url), "http_status": http}
     def outcome(status, success=False):
-        if status == "認證跳轉未完成" and http == 200:
-            return {**result, "status": "HTTP 200", "success": True, "page_condition": status}
-        return {**result, "status": status, "success": success}
+        value = {**result, "status": status, "success": success}
+        if status in ("安全驗證未完成", "認證跳轉未完成"):
+            value["page_condition"] = status
+        return normalize_manual_result(value)
     if page.get("browser_error") or url.startswith("chrome-error://"):
         return outcome("瀏覽器連線錯誤")
     if not url or url.startswith("about:"):
         return outcome("目的頁尚未完成載入")
     parts = urlsplit(url)
     path = parts.path.rstrip("/").casefold()
+    challenge_titles = ("client challenge", "just a moment", "請稍候", "are you a robot",
+                        "verify you are human", "attention required!")
+    challenge = (page.get("captcha") or any(x in title.casefold() for x in challenge_titles)
+                 or has_verification_message(title + "\n" + body))
+    if challenge:
+        return outcome("安全驗證未完成")
     if same_site(url):
         return outcome("認證跳轉未完成" if path in ("/login", "/user/login") or
                        path.startswith("/er/geter/") else "連線後仍停留館內網站")
-    challenge_titles = ("client challenge", "just a moment", "請稍候", "are you a robot",
-                        "verify you are human", "attention required!")
-    challenge_text = ("please complete the security check", "please confirm you are a human",
-                      "enter the characters seen in the image", "verify you are human",
-                      "checking your browser", "performing security verification",
-                      "安全驗證程序無法完成", "正在驗證您是否為真人")
-    challenge = (page.get("captcha") or any(x in title.casefold() for x in challenge_titles)
-                 or any(x in body.casefold() for x in challenge_text))
     login = (page.get("password") or path in ("/login", "/user/login", "/signin", "/sign-in", "/account/login")
              or path.startswith(("/shibboleth.sso/", "/saml/", "/oauth/authorize")))
-    # DOI 與明確轉址頁保留認證註記；HTTP 200 仍依連線成功計算。
+    # 等待中介頁繼續轉址，避免在抵達安全驗證頁前就提前通過。
     host = (parts.hostname or "").casefold()
     if (host in ("doi.org", "dx.doi.org") or host.startswith(("doi-org.erm.", "dx-doi-org.erm."))
             or page.get("refresh") or title.casefold().startswith(("redirecting", "正在轉址"))):
         return outcome("認證跳轉未完成")
     if http == 200:
         # 連線檢測以目前目的文件的 HTTP 回應為準；保留驗證狀況供報告說明。
-        condition = ("安全驗證未完成" if challenge else "資源登入未完成" if login
-                     else "目的頁沒有可讀內容" if not body else "")
+        condition = ("資源登入未完成" if login else "目的頁沒有可讀內容" if not body else "")
         return {**outcome("HTTP 200", True), **({"page_condition": condition} if condition else {})}
-    if challenge:
-        return outcome("安全驗證未完成")
     if login:
         return outcome("資源登入未完成")
     if http >= 400:
@@ -574,7 +571,8 @@ def connection_result(driver) -> dict:
 
 def wait_resource_result(driver, timeout: float = AUTH_WAIT_SECONDS,
                          stable_seconds: float = RESOURCE_STABLE_SECONDS) -> dict:
-    """保留同一分頁等待跳轉；暫時 503 重載一次，已確認的認證 200 保留註記。"""
+    """保留同一分頁等待跳轉；驗證期限內未解除時回報需要人工測試。"""
+    print(f"{timeout:g}秒內等待網頁回應...", flush=True)
     started = time.monotonic()
     stable_since = None
     previous = None
@@ -582,15 +580,12 @@ def wait_resource_result(driver, timeout: float = AUTH_WAIT_SECONDS,
     last_signature = None
     service_error_since = None
     retry_count = 0
-    pending_redirect = None
     outcome = {"success": False, "status": "目的頁尚未完成載入", "connection_url": ""}
     while True:
         try:
             page = driver.execute_script(RESOURCE_STATE_SCRIPT)
             now = time.monotonic()
             outcome = classify_connection_page(page)
-            pending_redirect = (outcome if outcome.get("http_status") == 200
-                                and outcome.get("page_condition") == "認證跳轉未完成" else None)
             # 觀察紀錄保留內容變化；HTTP 200 連線判定只要求目前文件與回應安定。
             signature = (outcome["connection_url"], outcome["status"], outcome.get("http_status"),
                          page.get("title", ""), page.get("document_id"),
@@ -633,19 +628,16 @@ def wait_resource_result(driver, timeout: float = AUTH_WAIT_SECONDS,
                 raise
             # 導覽切換時 execution context 可能短暫消失，不能沿用先前的成功候選。
             stable_since = previous = None
-            outcome = {"success": False, "status": "目的頁尚未完成載入",
-                       "connection_url": outcome["connection_url"]}
+            if outcome.get("status") != MANUAL_TEST:
+                outcome = {"success": False, "status": "目的頁尚未完成載入",
+                           "connection_url": outcome["connection_url"]}
         remaining = timeout - (time.monotonic()-started)
         if remaining <= 0:
-            if pending_redirect is not None:
-                # 已實際取得認證入口 HTTP 200；後續讀取逾時不能推翻該連線結果。
-                # 若已讀到新的回應（例如 403／503），上方會清除這個候選。
-                outcome = pending_redirect
-            elif outcome["success"]:
+            if outcome["success"]:
                 outcome = {**outcome, "success": False, "status": "目的頁未穩定"}
             event("resource_wait_timeout", status=outcome["status"],
                   url=outcome["connection_url"], duration_s=round(time.monotonic()-started, 3))
-            return {**outcome, "authentication_wait_s": round(time.monotonic()-started, 3),
+            return {**normalize_manual_result(outcome), "authentication_wait_s": round(time.monotonic()-started, 3),
                     "connection_observations": history}
         time.sleep(min(POLL_SECONDS, remaining))
 
@@ -682,13 +674,14 @@ def check_connection(driver, link, title: str) -> dict:
         except WebDriverException as exc:
             error = re.search(r"net::(ERR_[A-Z0-9_]+)", str(exc))
             if error:
-                return {"success": False, "status": f"瀏覽器連線錯誤：{error[1]}",
-                        "connection_url": target}
+                return normalize_manual_result({"success": False, "status": f"瀏覽器連線錯誤：{error[1]}",
+                                                "connection_url": target})
             raise
         try:
             opened_page(driver, origin, handles)
         except TimeoutException:
-            return {"success": False, "status": "點擊平台連結後未開啟頁面", "connection_url": target}
+            return normalize_manual_result({"success": False, "status": "點擊平台連結後未開啟頁面",
+                                            "connection_url": target})
         outcome = wait_resource_result(driver)
         if outcome["connection_url"].startswith("chrome-error://") and target:
             outcome["connection_url"] = target
@@ -708,45 +701,38 @@ def check_connection(driver, link, title: str) -> dict:
 
 
 def connection_state(status: str, success: bool) -> str:
+    if manual_test_required({"status": status, "success": success}):
+        return MANUAL_TEST
     if success:
         return "可連線"
-    if status in ("安全驗證未完成", "資源登入未完成", "認證跳轉未完成"):
-        return "認證未完成"
     if status in ("HTTP 401", "HTTP 403"):
         return "拒絕存取"
     if status == "HTTP 404":
         return "資源不存在"
-    if status == "HTTP 429":
-        return "請求受限"
     match = re.fullmatch(r"HTTP (\d{3})", status)
     if match and int(match[1]) >= 500:
         return "平台錯誤"
-    return "連線失敗"
+    return MANUAL_TEST
 
 
 def connection_note(status: str, success: bool, page_condition: str = "") -> str:
     """只說明平台連線結果。"""
+    if manual_test_required({"status": status, "success": success, "page_condition": page_condition}):
+        return MANUAL_TEST
     if success:
         if page_condition:
-            detail = {"安全驗證未完成": "仍需安全驗證", "資源登入未完成": "仍需資源登入",
-                      "認證跳轉未完成": "認證跳轉未完成，需人工確認"}.get(
+            detail = {"資源登入未完成": "仍需資源登入"}.get(
                 page_condition, page_condition)
             return f"連線成功；{detail}。"
         return "連線成功。" if status.startswith("HTTP ") else "頁面可連線；HTTP 狀態未取得。"
-    if status in ("安全驗證未完成", "資源登入未完成", "認證跳轉未完成"):
-        return "已保留同一分頁等待認證，仍未進入資源內容；需人工確認，不能據此判定資源失效。"
-    if status in ("目的頁未穩定", "目的頁尚未完成載入"):
-        return "等待期限內未取得穩定的資源頁面。"
     if status in ("HTTP 401", "HTTP 403"):
         return "平台已回應但拒絕存取；可能需要登入、授權或受到安全機制限制。"
     if status == "HTTP 404":
         return "平台已回應，但目的頁不存在。"
-    if status == "HTTP 429":
-        return "平台已回應但限制請求頻率；請降低檢測頻率。"
     match = re.fullmatch(r"HTTP (\d{3})", status)
     if match and int(match[1]) >= 500:
         return "平台伺服器回應錯誤。"
-    return "平台未能正常開啟。"
+    return MANUAL_TEST
 
 
 def save_results(output: list[dict], path: Path | None) -> None:
@@ -821,7 +807,7 @@ def check_category(driver, category: str, data: dict, output: list[dict], path: 
                     if fresh_key != key:
                         raise RuntimeError("清單更新後資源識別不同，停止以免點錯項目")
                     title = fresh_title
-            case.update(outcome)
+            case.update(normalize_manual_result(outcome))
             case["connection_state"] = connection_state(case["status"], case["success"])
             case["connection_note"] = connection_note(case["status"], case["success"], case.get("page_condition", ""))
             case["reason"] = "" if case["success"] else case["status"]
@@ -832,16 +818,19 @@ def check_category(driver, category: str, data: dict, output: list[dict], path: 
                   error_type=type(exc).__name__)
             if browser_session_lost(exc):
                 session_error = exc
+        uninspected = case.get("original_status", case["status"]) == "未檢查"
+        case = normalize_manual_result(case)
         output.append(case)
         save_results(output, report_path)
         event("resource_result", category=category, position=position,
               success=case["success"], status=case["status"])
-        print(f"[{'PASS' if case['success'] else 'FAIL'}] {category} 第 {position} 筆｜{title}："
+        label = "MANUAL" if case["status"] == MANUAL_TEST else "PASS" if case["success"] else "FAIL"
+        print(f"[{label}] {category} 第 {position} 筆｜{title}："
               f"狀態：{case['connection_state']}（{case['status']}）｜註解：{case['connection_note']}"
               f"｜{case['connection_url'] or '未取得目的網址'}", flush=True)
         if session_error is not None:
             raise BrowserSessionLost("瀏覽器工作階段已中斷，停止後續操作並保留目前進度") from session_error
-        if case["status"] == "未檢查":
+        if uninspected:
             # 找不到連線入口或無法完成操作時保留該筆；已取得連線失敗狀態則記錄並接續。
             break
         進度.advance(data, category, position, key, path, total=total)
@@ -895,18 +884,18 @@ def main() -> int:
                 except Exception as exc:
                     reason = (str(exc).splitlines() or [type(exc).__name__])[0]
                     event("category_failure", category=category, error_type=type(exc).__name__)
-                    results.append({"category": category, "position": 進度.next_position(data["categories"][category]),
+                    results.append(normalize_manual_result({"category": category, "position": 進度.next_position(data["categories"][category]),
                                     "name": "清單或進度檢查", "success": False, "status": "操作未完成",
-                                    "reason": reason, "url": TARGET_URL})
+                                    "reason": reason, "url": TARGET_URL}))
                     save_results(results, args.report_json)
-                    print(f"[FAIL] {category}：{reason}", flush=True)
+                    print(f"[MANUAL] {category}：{MANUAL_TEST}", flush=True)
                     if browser_session_lost(exc):
                         break
     except Exception as exc:
         reason = (str(exc).splitlines() or [type(exc).__name__])[0]
-        results.append({"category": "登入或進度", "position": 0, "name": "檢測準備", "success": False,
-                        "reason": reason, "url": TARGET_URL})
-        print(f"[FAIL] {reason}", flush=True)
+        results.append(normalize_manual_result({"category": "登入或進度", "position": 0, "name": "檢測準備",
+                        "success": False, "status": "操作未完成", "reason": reason, "url": TARGET_URL}))
+        print(f"[MANUAL] {MANUAL_TEST}", flush=True)
     finally:
         try:
             save_results(results, args.report_json)

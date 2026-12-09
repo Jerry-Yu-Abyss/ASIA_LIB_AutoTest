@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from 電子資源 import 錯誤清單
+from 電子資源.連線結果 import MANUAL_TEST, manual_test_required, normalize_manual_result
 
 LINE_CONFIG = ROOT / "config" / "line.local.json"
 REPORT_DIR = ROOT / ".local" / "reports"
@@ -155,29 +156,28 @@ def message_length(message: str) -> int:
 
 
 def connection_comment(item: dict) -> str:
-    """以狀態加簡短註解呈現結果，不改變原檢測判定。"""
+    """驗證受阻只顯示需要人工測試，其餘結果保留狀態及簡短註解。"""
+    if manual_test_required(item):
+        return MANUAL_TEST
     status = short(item.get("status") or "未取得狀態", 80)
     if item.get("success"):
-        conditions = {"安全驗證未完成": "仍需安全驗證", "資源登入未完成": "仍需資源登入",
-                      "認證跳轉未完成": "認證跳轉未完成，需人工確認",
+        conditions = {"資源登入未完成": "仍需資源登入",
                       "目的頁沒有可讀內容": "目的頁沒有可讀內容"}
         condition = conditions.get(item.get("page_condition"))
         note = f"連線成功；{condition}" if condition else "連線成功"
         return f"{status} ({note})" if status.startswith("HTTP ") else "HTTP 狀態未取得 (頁面已載入)"
     http = item.get("http_status")
-    if (status in ("安全驗證未完成", "資源登入未完成", "認證跳轉未完成")
+    if (status == "資源登入未完成"
             and isinstance(http, (int, float)) and 100 <= http <= 599):
         return f"HTTP {int(http)} ({status}，需人工確認)"
     descriptions = {
         "HTTP 401": "需要登入或身分驗證", "HTTP 403": "拒絕存取", "HTTP 404": "目的頁不存在",
-        "HTTP 408": "請求逾時", "HTTP 429": "請求過於頻繁", "HTTP 500": "伺服器內部錯誤",
+        "HTTP 408": "請求逾時", "HTTP 500": "伺服器內部錯誤",
         "HTTP 502": "閘道錯誤", "HTTP 503": "服務暫時無法使用", "HTTP 504": "閘道連線逾時",
         "平台連線逾時": "等待平台回應逾時", "點擊平台連結後未開啟頁面": "未開啟目的頁",
         "連線後仍停留館內網站": "未連至資源平台", "重新導向至登入頁": "需要登入",
         "目的頁沒有可讀內容": "無法確認頁面內容",
-        "安全驗證未完成": "等待後仍需安全驗證，請人工確認",
         "資源登入未完成": "等待後仍需登入，請人工確認",
-        "認證跳轉未完成": "等待後仍未抵達資源平台",
         "目的頁尚未完成載入": "等待後頁面仍未載入完成",
         "目的頁未穩定": "等待後頁面仍持續變動",
     }
@@ -196,8 +196,11 @@ def connection_comment(item: dict) -> str:
 
 def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
     if not isinstance(data, list) or not data:
-        return [{"suite": name, "name": "執行或資料擷取", "passed": False,
-                 "reason": "未產生完整報告，請查本機紀錄", "url": fallback}]
+        case = {"suite": name, "name": "執行或資料擷取", "passed": False,
+                "reason": "未產生完整報告，請查本機紀錄", "url": fallback}
+        if name == "電子資源列表":
+            case.update(status=MANUAL_TEST, original_reason=case["reason"], reason=MANUAL_TEST)
+        return [case]
     cases = []
     for item in data:
         if not isinstance(item, dict):
@@ -221,6 +224,9 @@ def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
             label, passed = ("登入與我的書房" if name == "我的書房" else "電子資源登入"), bool(item.get("success"))
             reason, books = item.get("reason", ""), []
         elif name == "電子資源列表":
+            if not item.get("success") and not item.get("status") and item.get("name") in ("清單或進度檢查", "檢測準備"):
+                item = {**item, "status": "操作未完成"}
+            item = normalize_manual_result(item)
             label = f"{item.get('category', '')} 第 {item.get('position', '?')} 筆 {item.get('name', '')}"
             passed = bool(item.get("success"))
             reason, books = connection_comment(item), []
@@ -230,6 +236,9 @@ def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
         case = {"suite": name, "name": short(label, 65), "passed": passed,
                 "reason": short(reason, 120), "url": safe_url(item.get("url"), fallback)}
         if name == "電子資源列表":
+            for field in ("original_status", "original_reason", "original_connection_note"):
+                if field in item:
+                    case[field] = item[field]
             case.update(category=short(item.get("category"), 30), position=item.get("position", "?"),
                         resource_name=short(item.get("name"), 65))
         if name in ("館藏查詢", "網路書店推薦"):
@@ -302,7 +311,7 @@ def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
                     code = process.wait()
                     if timed_out.is_set():
                         code = 1
-                        message = f"[FAIL] 執行超過 {max_runtime} 秒\n"
+                        message = f"[MANUAL] {MANUAL_TEST}\n[OBS] 執行超過 {max_runtime} 秒\n"
                         print(message, end="", flush=True)
                         log_file.write(message)
             finally:
@@ -323,19 +332,22 @@ def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
         錯誤清單.update(data, report.stem, checked_at=checked_at,
                       source=str(report.relative_to(ROOT)))
     cases = normalize(name, data, code, fallback)
-    if timed_out.is_set() and data is not None:
+    if timed_out.is_set():
         # 部分報告可保留通過項目，但不能把尚未測完的項目當成整批完成。
-        cases = [case for case in cases if case["name"] != "程式結束狀態"]
+        cases = [case for case in cases if case["name"] != "程式結束狀態"] if data is not None else []
         cases.append({"suite": name, "name": "檢測未完成", "passed": False,
-                      "reason": f"執行超過 {max_runtime} 秒；已完成結果已保留，其餘項目未完成",
+                      "reason": MANUAL_TEST, "status": MANUAL_TEST,
+                      "original_reason": f"執行超過 {max_runtime} 秒；已完成結果已保留，其餘項目未完成",
                       "url": fallback})
-    if data is None and connection_error:
-        cases[0]["reason"] = "圖書館網站連線逾時，請稍後再試或檢查網路"
-    elif data is None and log.exists():
+    if not timed_out.is_set() and data is None and connection_error:
+        field = "original_reason" if cases[0].get("status") == MANUAL_TEST else "reason"
+        cases[0][field] = "圖書館網站連線逾時，請稍後再試或檢查網路"
+    elif not timed_out.is_set() and data is None and log.exists():
         failures = [line.removeprefix("[FAIL] ").strip() for line in log.read_text(encoding="utf-8").splitlines()
                     if line.startswith("[FAIL] ")]
         if failures:
-            cases[0]["reason"] = short(failures[-1], 120)
+            field = "original_reason" if cases[0].get("status") == MANUAL_TEST else "reason"
+            cases[0][field] = short(failures[-1], 120)
     return code, cases, log
 
 def detail_message(title: str, cases: list[dict]) -> str:

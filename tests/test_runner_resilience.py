@@ -113,8 +113,9 @@ class RunnerResilienceTests(unittest.TestCase):
                              ["Book 1", "Book 5", "Book 10"])
             self.assertEqual(cases[1]["name"], "檢測未完成")
             self.assertFalse(cases[1]["passed"])
-            self.assertIn("執行超過 1 秒", cases[1]["reason"])
-            self.assertIn("已完成結果已保留", cases[1]["reason"])
+            self.assertEqual(cases[1]["reason"], "需要人工測試")
+            self.assertIn("執行超過 1 秒", cases[1]["original_reason"])
+            self.assertIn("已完成結果已保留", cases[1]["original_reason"])
             self.assertIn("CHECKPOINT_SAVED", log.read_text(encoding="utf-8"))
             self.assertEqual(json.loads((root / "checkpoint_館藏查詢.json").read_text(encoding="utf-8")), data)
 
@@ -142,9 +143,7 @@ class RunnerResilienceTests(unittest.TestCase):
 
     def test_http_200_conditions_remain_passed_with_explanatory_line_notes(self):
         conditions = {
-            "安全驗證未完成": "仍需安全驗證",
             "資源登入未完成": "仍需資源登入",
-            "認證跳轉未完成": "認證跳轉未完成，需人工確認",
             "目的頁沒有可讀內容": "目的頁沒有可讀內容",
         }
         for condition, note in conditions.items():
@@ -159,6 +158,17 @@ class RunnerResilienceTests(unittest.TestCase):
                 message = notify.detail_message("三 通過明細", cases)
                 self.assertIn("✅", message)
                 self.assertIn(f"連線註解：HTTP 200 (連線成功；{note})", message)
+
+    def test_verification_reports_never_appear_as_passed_in_line(self):
+        for status, condition in (("需要人工測試", ""), ("HTTP 200", "安全驗證未完成"),
+                                  ("認證跳轉未完成", ""), ("HTTP 403", "機器人驗證")):
+            with self.subTest(status=status, condition=condition):
+                item = {"category": "資料庫", "position": 107, "name": "Ingenta",
+                        "success": True, "status": status, "http_status": 200, "page_condition": condition}
+                cases = notify.normalize("電子資源列表", [item], 0, notify.SUITES[-1][2])
+                self.assertFalse(cases[0]["passed"])
+                self.assertEqual(cases[0]["reason"], "需要人工測試")
+                self.assertIn("連線註解：需要人工測試", notify.detail_message("未通過明細", cases))
 
 
 if __name__ == "__main__":

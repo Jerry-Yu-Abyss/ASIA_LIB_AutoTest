@@ -15,6 +15,7 @@ from selenium.common.exceptions import StaleElementReferenceException
 from 圖書館.調用子程式.帳號登入 import DEFAULT_CONFIG, load_config, resolve_captcha_mode
 from 圖書館.調用子程式.查詢共用 import open_page
 from 電子資源.登入檢測 import TARGET_URL, authenticated, submit_login
+from 電子資源.連線結果 import MANUAL_TEST, normalize_manual_result
 from 電子資源.列表檢測 import (CATEGORY_PATHS, PER_PAGE, check_connection, identity,
                             item_at, open_category, prepare, read_total, select_controls,
                             visible_resources, go_to_page, same_site)
@@ -51,15 +52,17 @@ def matching_title(title: str, query: str) -> bool:
 
 
 def classify_outcome(outcome: dict) -> dict:
-    """與列表檢測一致：外部平台的 HTTP 200 登入頁也算連線成功。"""
-    result = dict(outcome)
+    """與列表檢測一致：驗證受阻統一回報人工測試。"""
+    result = dict(normalize_manual_result(outcome))
+    if result.get("status") == MANUAL_TEST:
+        return result
     url = result.get("connection_url", "")
     path = urlsplit(url).path.rstrip("/").casefold()
     is_http_200 = result.get("http_status") == 200 or result.get("status") == "HTTP 200"
     if (path in ("/login", "/user/login", "/signin", "/sign-in")
             and (same_site(url) or not is_http_200)):
         result.update(success=False, status="重新導向至登入頁")
-    return result
+    return normalize_manual_result(result)
 
 
 def network_entry(event: dict) -> dict | None:

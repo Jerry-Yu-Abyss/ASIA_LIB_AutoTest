@@ -35,7 +35,7 @@ class ResourceAuthenticationTests(unittest.TestCase):
                 self.assertNotIn("private", str(result))
                 self.assertNotIn("secret", str(result))
 
-    def test_http_200_authentication_redirect_is_success_with_manual_note(self):
+    def test_unresolved_http_200_authentication_redirect_requires_manual_testing(self):
         states = [page(url="https://erm.asia.edu.tw:8443/login/?token=secret"),
                   page(url="https://erm.asia.edu.tw/er/geter/123/"),
                   page(url="https://dx-doi-org.erm.asia.edu.tw:8443/10.1000/123"),
@@ -44,19 +44,17 @@ class ResourceAuthenticationTests(unittest.TestCase):
         for state in states:
             with self.subTest(state=state):
                 result = self.run_wait([state])
-                self.assertTrue(result["success"])
-                self.assertEqual(result["status"], "HTTP 200")
+                self.assertFalse(result["success"])
+                self.assertEqual(result["status"], "需要人工測試")
                 self.assertEqual(result["page_condition"], "認證跳轉未完成")
-                self.assertEqual(listing.connection_state(result["status"], result["success"]), "可連線")
+                self.assertEqual(listing.connection_state(result["status"], result["success"]), "需要人工測試")
                 self.assertEqual(listing.connection_note(result["status"], result["success"], result["page_condition"]),
-                                 "連線成功；認證跳轉未完成，需人工確認。")
+                                 "需要人工測試")
                 self.assertNotIn("private", str(result))
                 self.assertNotIn("secret", str(result))
 
     def test_http_200_response_passes_and_retains_page_condition(self):
-        cases = [(page(title="Client Challenge", body=""), "安全驗證未完成"),
-                 (page(body="Enter the characters seen in the image below:"), "安全驗證未完成"),
-                 (page(password=True), "資源登入未完成"),
+        cases = [(page(password=True), "資源登入未完成"),
                  (page(url="https://publisher.example/login/"), "資源登入未完成"),
                  (page(body=""), "目的頁沒有可讀內容"), (page(ready="interactive"), None)]
         for state, condition in cases:
@@ -96,31 +94,34 @@ class ResourceAuthenticationTests(unittest.TestCase):
         self.assertGreaterEqual(result["authentication_wait_s"], 0.8)
         self.assertEqual(result["connection_observations"][0]["http_status"], 403)
 
-    def test_http_200_captcha_passes_without_waiting_for_authentication_deadline(self):
+    def test_http_200_captcha_requires_manual_testing_after_deadline(self):
         result = self.run_wait([page(title="Client Challenge", body="Answer CAPTCHA")], timeout=1)
-        self.assertTrue(result["success"])
-        self.assertEqual(result["status"], "HTTP 200")
+        self.assertFalse(result["success"])
+        self.assertEqual(result["status"], "需要人工測試")
         self.assertEqual(result["page_condition"], "安全驗證未完成")
         self.assertEqual(result["http_status"], 200)
-        self.assertLess(result["authentication_wait_s"], 1)
+        self.assertGreaterEqual(result["authentication_wait_s"], 1)
 
-    def test_changing_challenge_text_does_not_invalidate_current_http_200(self):
+    def test_changing_http_200_challenge_text_still_requires_manual_testing(self):
         result = self.run_wait([page(title="Client Challenge", body=f"Checking {i}") for i in range(10)],
                                timeout=1)
-        self.assertTrue(result["success"])
-        self.assertLess(result["authentication_wait_s"], 1)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["status"], "需要人工測試")
+        self.assertGreaterEqual(result["authentication_wait_s"], 1)
 
     def test_reload_or_navigation_error_resets_success_stability(self):
         for interrupt in (page(document_id=2), WebDriverException("execution context destroyed")):
             with self.subTest(interrupt=interrupt):
                 result = self.run_wait([page(), interrupt, page(document_id=3)], timeout=0.7, stable=0.6)
                 self.assertFalse(result["success"])
-                self.assertEqual(result["status"], "目的頁未穩定")
+                self.assertEqual(result["status"], "需要人工測試")
+                self.assertEqual(result["original_status"], "目的頁未穩定")
 
-    def test_confirmed_200_redirect_survives_subsequent_read_timeouts(self):
+    def test_unresolved_200_redirect_still_requires_manual_testing_after_read_timeouts(self):
         result = self.run_wait([page(url="https://erm.asia.edu.tw/er/geter/123/"),
                                 listing.TimeoutException("script timed out")], timeout=0.7, stable=0.6)
-        self.assertTrue(result["success"])
+        self.assertFalse(result["success"])
+        self.assertEqual(result["status"], "需要人工測試")
         self.assertEqual(result["http_status"], 200)
         self.assertEqual(result["page_condition"], "認證跳轉未完成")
 
@@ -133,13 +134,20 @@ class ResourceAuthenticationTests(unittest.TestCase):
     def test_new_403_challenge_does_not_reuse_previous_http_200(self):
         result = self.run_wait([page(), page(title="Client Challenge", status=403)], timeout=1)
         self.assertFalse(result["success"])
-        self.assertEqual(result["status"], "安全驗證未完成")
+        self.assertEqual(result["status"], "需要人工測試")
         self.assertEqual(result["http_status"], 403)
 
     def test_plain_403_remains_http_failure_after_wait(self):
         result = self.run_wait([page(title="Forbidden", status=403)], timeout=1)
         self.assertFalse(result["success"])
         self.assertEqual(result["status"], "HTTP 403")
+
+    def test_http_429_requires_manual_testing_and_retains_original_http_status(self):
+        result = self.run_wait([page(status=429, title="Too Many Requests")], timeout=1)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["status"], "需要人工測試")
+        self.assertEqual(result["original_status"], "HTTP 429")
+        self.assertEqual(result["http_status"], 429)
 
     def test_temporary_503_reloads_destination_once_and_requires_new_200(self):
         elapsed = [0.0]
@@ -173,11 +181,35 @@ class ResourceAuthenticationTests(unittest.TestCase):
                 listing.wait_resource_result(driver)
         sleep.assert_not_called()
 
-    def test_challenge_is_connection_success_with_authentication_note(self):
+    def test_challenge_state_and_note_both_require_manual_testing(self):
         result = listing.classify_connection_page(page(title="Client Challenge"))
-        self.assertEqual(listing.connection_state(result["status"], result["success"]), "可連線")
+        self.assertEqual(listing.connection_state(result["status"], result["success"]), "需要人工測試")
         self.assertEqual(listing.connection_note(result["status"], result["success"], result["page_condition"]),
-                         "連線成功；仍需安全驗證。")
+                         "需要人工測試")
+
+    def test_verification_messages_require_manual_testing_regardless_of_http_or_redirect(self):
+        messages = ("驗證未通過", "機器人驗證", "抵禦惡意機器人", "安全驗證程序無法完成",
+                    "正在執行安全驗證", "Verify you are human")
+        for status in (0, 200, 403, 503):
+            for body in messages:
+                with self.subTest(status=status, body=body):
+                    result = listing.classify_connection_page(page(status=status, body=body, refresh=True))
+                    self.assertFalse(result["success"])
+                    self.assertEqual(result["status"], "需要人工測試")
+                    self.assertEqual(result["http_status"], status)
+                    self.assertEqual(result["page_condition"], "安全驗證未完成")
+
+    def test_internal_200_must_not_pass_before_later_bot_block(self):
+        result = self.run_wait([page(url="https://erm.asia.edu.tw/er/geter/123/")] * 25 +
+                               [page(title="請稍候...", body="抵禦惡意機器人", status=403)], timeout=7)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["status"], "需要人工測試")
+        self.assertEqual(result["http_status"], 403)
+
+    def test_verification_can_recover_after_old_45_second_limit(self):
+        result = self.run_wait([page(title="Client Challenge", status=403)] * 250 + [page()], timeout=100)
+        self.assertTrue(result["success"])
+        self.assertGreater(result["authentication_wait_s"], 50)
 
 
 @unittest.skipUnless(os.environ.get("RUN_BROWSER_TESTS") == "1", "以 RUN_BROWSER_TESTS=1 啟用 Chrome 回歸")
@@ -248,20 +280,20 @@ class ResourceAuthenticationBrowserTests(unittest.TestCase):
         self.assertGreaterEqual(result["authentication_wait_s"], 4)
         self.assertEqual(self.driver.window_handles, handles)
 
-    def test_real_http_200_captcha_is_connection_success(self):
+    def test_real_http_200_captcha_requires_manual_testing(self):
         self.driver.get(self.base+"/captcha")
         result = listing.wait_resource_result(self.driver, timeout=0.6, stable_seconds=0.2)
-        self.assertTrue(result["success"])
+        self.assertFalse(result["success"])
         self.assertEqual(result["http_status"], 200)
-        self.assertEqual(result["status"], "HTTP 200")
+        self.assertEqual(result["status"], "需要人工測試")
         self.assertEqual(result["page_condition"], "安全驗證未完成")
 
-    def test_real_http_200_pending_redirect_is_connection_success(self):
+    def test_real_http_200_pending_redirect_requires_manual_testing(self):
         self.driver.get(self.base+"/redirect")
         result = listing.wait_resource_result(self.driver, timeout=0.6, stable_seconds=0.2)
-        self.assertTrue(result["success"])
+        self.assertFalse(result["success"])
         self.assertEqual(result["http_status"], 200)
-        self.assertEqual(result["status"], "HTTP 200")
+        self.assertEqual(result["status"], "需要人工測試")
         self.assertEqual(result["page_condition"], "認證跳轉未完成")
 
     def test_pending_dom_does_not_block_reading_http_200_response(self):

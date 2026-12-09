@@ -9,6 +9,7 @@ import tempfile
 
 from 電子資源.操作觀測 import clean_url
 from 電子資源.進度 import CATEGORIES, ROOT, exclusive
+from 電子資源.連線結果 import MANUAL_TEST, normalize_manual_result
 
 
 DIRECTORY = ROOT / "錯誤資源清單"
@@ -37,6 +38,7 @@ def update(results: list[dict], batch: str, *, directory: Path | None = None,
                     rows = list(reader)
             before = [row.copy() for row in rows]
             for item in results:
+                item = normalize_manual_result(item)
                 name = str(item.get("name") or "").strip()
                 if (item.get("category") != category or not name
                         or name in ("清單或進度檢查", "檢測準備")
@@ -61,7 +63,8 @@ def update(results: list[dict], batch: str, *, directory: Path | None = None,
                 row.update({"資源識別碼": key or row["資源識別碼"], "資源名稱": name,
                             "清單筆次": str(item.get("position", "")),
                             "追蹤狀態": "已恢復" if item["success"] else "待確認",
-                            "最近檢測結果": "通過" if item["success"] else "未通過",
+                            "最近檢測結果": ("通過" if item["success"] else
+                                         MANUAL_TEST if item.get("status") == MANUAL_TEST else "未通過"),
                             "最近檢測時間": checked_at, "最近檢測批次": batch,
                             "來源報告": source})
                 if not item["success"]:
