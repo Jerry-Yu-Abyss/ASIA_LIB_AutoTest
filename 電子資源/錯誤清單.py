@@ -1,4 +1,4 @@
-"""依資源類型累計報錯資源；成功複測保留紀錄並標示恢復。"""
+"""以單一 CSV 累計各類報錯資源，保留歷史次數及恢復狀態。"""
 from __future__ import annotations
 
 import csv
@@ -13,10 +13,46 @@ from 電子資源.連線結果 import MANUAL_TEST, normalize_manual_result
 
 
 DIRECTORY = ROOT / "錯誤資源清單"
+FILENAME = "錯誤資源清單.csv"
 FIELDS = ("資源識別碼", "資源類型", "資源名稱", "清單筆次", "追蹤狀態", "錯誤狀態",
           "HTTP狀態", "失敗原因", "連線註解", "目的網址", "首次報錯時間", "最近報錯時間",
           "報錯次數", "最近檢測時間", "最近檢測結果", "最近檢測批次", "來源報告")
 TAIPEI = timezone(timedelta(hours=8))
+
+
+def read_rows(path: Path) -> list[dict]:
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if tuple(reader.fieldnames or ()) != FIELDS:
+            raise ValueError(f"錯誤資源清單欄位不正確：{path}")
+        return list(reader)
+
+
+def find_row(rows: list[dict], category: str, key: str, name: str) -> dict | None:
+    candidates = [row for row in rows if row["資源類型"] == category]
+    matches = [row for row in candidates if key and row["資源識別碼"] == key]
+    if not matches:
+        matches = [row for row in candidates if row["資源名稱"] == name
+                   and (not key or not row["資源識別碼"])]
+    return matches[0] if len(matches) == 1 else None
+
+
+def merge_legacy_rows(rows: list[dict], legacy: list[dict]) -> None:
+    """清理中斷後可再次匯入，不重複累計已存在的歷史紀錄。"""
+    for item in legacy:
+        row = find_row(rows, item["資源類型"], item["資源識別碼"], item["資源名稱"])
+        if row is None:
+            rows.append(item.copy())
+            continue
+        latest = max((row, item), key=lambda value: value["最近檢測時間"])
+        failure = max((row, item), key=lambda value: value["最近報錯時間"])
+        merged = latest.copy()
+        merged["資源識別碼"] = row["資源識別碼"] or item["資源識別碼"]
+        merged["首次報錯時間"] = min(value for value in (row["首次報錯時間"], item["首次報錯時間"]) if value)
+        merged["報錯次數"] = str(max(int(row["報錯次數"]), int(item["報錯次數"])))
+        for field in ("錯誤狀態", "HTTP狀態", "失敗原因", "連線註解", "目的網址", "最近報錯時間"):
+            merged[field] = failure[field]
+        row.update(merged)
 
 
 def update(results: list[dict], batch: str, *, directory: Path | None = None,
@@ -25,58 +61,51 @@ def update(results: list[dict], batch: str, *, directory: Path | None = None,
     directory = directory if directory is not None else DIRECTORY
     checked_at = checked_at or datetime.now(TAIPEI).isoformat(timespec="seconds")
     directory.mkdir(parents=True, exist_ok=True)
-    # 鎖與暫存檔不進入可追蹤的 CSV 目錄。
+    # 所有分類共用同一份檔案與鎖；舊檔成功保存後才移除。
     with exclusive(ROOT / ".local" / "錯誤資源清單.lock"):
-        for category in CATEGORIES:
-            path = directory / f"{category}.csv"
-            rows = []
-            if path.exists():
-                with path.open(encoding="utf-8-sig", newline="") as stream:
-                    reader = csv.DictReader(stream)
-                    if tuple(reader.fieldnames or ()) != FIELDS:
-                        raise ValueError(f"錯誤資源清單欄位不正確：{path}")
-                    rows = list(reader)
-            before = [row.copy() for row in rows]
-            for item in results:
-                item = normalize_manual_result(item)
-                name = str(item.get("name") or "").strip()
-                if (item.get("category") != category or not name
-                        or name in ("清單或進度檢查", "檢測準備")
-                        or type(item.get("success")) is not bool):
-                    continue
-                key = item.get("resource_key") or ""
-                matches = [row for row in rows if key and row["資源識別碼"] == key]
-                if not matches:
-                    matches = [row for row in rows if row["資源名稱"] == name
-                               and (not key or not row["資源識別碼"])]
-                row = matches[0] if len(matches) == 1 else None
-                if row is None:
-                    if item["success"]:
-                        continue
-                    row = dict.fromkeys(FIELDS, "")
-                    row.update({"資源識別碼": key, "資源類型": category, "資源名稱": name,
-                                "首次報錯時間": checked_at, "報錯次數": "0"})
-                    rows.append(row)
-                if row["最近檢測時間"] > checked_at:
-                    continue
-                same_batch = row["最近檢測批次"] == batch
-                row.update({"資源識別碼": key or row["資源識別碼"], "資源名稱": name,
-                            "清單筆次": str(item.get("position", "")),
-                            "追蹤狀態": "已恢復" if item["success"] else "待確認",
-                            "最近檢測結果": ("通過" if item["success"] else
-                                         MANUAL_TEST if item.get("status") == MANUAL_TEST else "未通過"),
-                            "最近檢測時間": checked_at, "最近檢測批次": batch,
-                            "來源報告": source})
-                if not item["success"]:
-                    row.update({"錯誤狀態": item.get("status", "未檢查"),
-                                "HTTP狀態": str(item.get("http_status") or ""),
-                                "失敗原因": item.get("reason", ""),
-                                "連線註解": item.get("connection_note", ""),
-                                "目的網址": clean_url(item.get("connection_url") or ""),
-                                "最近報錯時間": checked_at,
-                                "報錯次數": str(int(row["報錯次數"]) + (not same_batch))})
-            if path.exists() and rows == before:
+        path = directory / FILENAME
+        rows = read_rows(path) if path.exists() else []
+        before = [row.copy() for row in rows]
+        legacy_paths = [directory / f"{category}.csv" for category in CATEGORIES
+                        if (directory / f"{category}.csv").exists()]
+        for legacy_path in legacy_paths:
+            merge_legacy_rows(rows, read_rows(legacy_path))
+        for raw_item in results:
+            item = normalize_manual_result(raw_item)
+            category = item.get("category")
+            name = str(item.get("name") or "").strip()
+            if (category not in CATEGORIES or not name
+                    or name in ("清單或進度檢查", "檢測準備")
+                    or type(item.get("success")) is not bool):
                 continue
+            key = item.get("resource_key") or ""
+            row = find_row(rows, category, key, name)
+            if row is None:
+                if item["success"]:
+                    continue
+                row = dict.fromkeys(FIELDS, "")
+                row.update({"資源識別碼": key, "資源類型": category, "資源名稱": name,
+                            "首次報錯時間": checked_at, "報錯次數": "0"})
+                rows.append(row)
+            if row["最近檢測時間"] > checked_at:
+                continue
+            same_batch = row["最近檢測批次"] == batch
+            row.update({"資源識別碼": key or row["資源識別碼"], "資源名稱": name,
+                        "清單筆次": str(item.get("position", "")),
+                        "追蹤狀態": "已恢復" if item["success"] else "待確認",
+                        "最近檢測結果": ("通過" if item["success"] else
+                                     MANUAL_TEST if item.get("status") == MANUAL_TEST else "未通過"),
+                        "最近檢測時間": checked_at, "最近檢測批次": batch,
+                        "來源報告": source})
+            if not item["success"]:
+                row.update({"錯誤狀態": item.get("status", "未檢查"),
+                            "HTTP狀態": str(item.get("http_status") or ""),
+                            "失敗原因": item.get("reason", ""),
+                            "連線註解": item.get("connection_note", ""),
+                            "目的網址": clean_url(item.get("connection_url") or ""),
+                            "最近報錯時間": checked_at,
+                            "報錯次數": str(int(row["報錯次數"]) + (not same_batch))})
+        if not path.exists() or rows != before:
             temporary = None
             try:
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8-sig", newline="",
@@ -89,3 +118,5 @@ def update(results: list[dict], batch: str, *, directory: Path | None = None,
             finally:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
+        for legacy_path in legacy_paths:
+            legacy_path.unlink()

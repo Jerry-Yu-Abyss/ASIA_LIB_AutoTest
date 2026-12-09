@@ -24,8 +24,18 @@ class ErrorListTests(unittest.TestCase):
         errors.update(items, batch, directory=self.directory, checked_at=at)
 
     def rows(self, category="資料庫"):
-        with (self.directory / f"{category}.csv").open(encoding="utf-8-sig", newline="") as stream:
-            return list(csv.DictReader(stream))
+        with (self.directory / errors.FILENAME).open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        return rows if category is None else [row for row in rows if row["資源類型"] == category]
+
+    def write_legacy(self, category, rows):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / f"{category}.csv"
+        with path.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=errors.FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+        return path
 
     def item(self, **changes):
         return {**dict(category="資料庫", name='資源, "A"\n第二行', position=1,
@@ -33,17 +43,70 @@ class ErrorListTests(unittest.TestCase):
                        reason="拒絕存取", connection_url="https://user:secret@example.org/a?token=secret#x"),
                 **changes}
 
-    def test_categories_csv_roundtrip_and_excludes_non_resource_failures(self):
+    def test_single_csv_roundtrip_includes_categories_and_excludes_non_resource_failures(self):
         self.update([self.item(), self.item(category="電子書", resource_key="book"),
                      self.item(category="電子期刊", success=True),
                      self.item(name="清單或進度檢查"), self.item(category="登入或進度")])
-        self.assertEqual(len(list(self.directory.glob("*.csv"))), 4)
+        self.assertEqual([path.name for path in self.directory.glob("*.csv")], [errors.FILENAME])
+        self.assertEqual(len(self.rows(None)), 2)
         self.assertEqual(len(self.rows()), 1)
         self.assertEqual(self.rows()[0]["資源名稱"], self.item()["name"])
         self.assertEqual(self.rows()[0]["目的網址"], "https://example.org/a")
         self.assertEqual(len(self.rows("電子書")), 1)
         self.assertEqual(self.rows("電子期刊"), [])
-        self.assertTrue((self.directory / "資料庫.csv").read_bytes().startswith(b"\xef\xbb\xbf"))
+        self.assertTrue((self.directory / errors.FILENAME).read_bytes().startswith(b"\xef\xbb\xbf"))
+
+    def test_same_key_and_name_in_different_categories_are_tracked_separately(self):
+        self.update([self.item(), self.item(category="電子書")])
+        self.update([self.item(success=True)], "two", "2026-12-09T14:00:00+08:00")
+        self.assertEqual(len(self.rows(None)), 2)
+        self.assertEqual(self.rows()[0]["追蹤狀態"], "已恢復")
+        self.assertEqual(self.rows("電子書")[0]["追蹤狀態"], "待確認")
+
+    def test_migrates_four_legacy_files_and_preserves_history_exactly(self):
+        self.update([self.item(), self.item(category="電子書")])
+        self.update([self.item()], "two", "2026-12-09T14:00:00+08:00")
+        self.update([self.item(success=True)], "three", "2026-12-10T14:00:00+08:00")
+        before = self.rows(None)
+        legacy_paths = [self.write_legacy(category, self.rows(category)) for category in errors.CATEGORIES]
+        (self.directory / errors.FILENAME).unlink()
+        self.update([], "migration")
+        self.assertEqual(self.rows(None), before)
+        self.assertTrue(all(not path.exists() for path in legacy_paths))
+        self.assertEqual([path.name for path in self.directory.glob("*.csv")], [errors.FILENAME])
+
+    def test_migration_save_failure_keeps_legacy_files_and_cleans_temporary_file(self):
+        self.update([self.item()])
+        legacy = self.write_legacy("資料庫", self.rows())
+        before = legacy.read_bytes()
+        combined = self.directory / errors.FILENAME
+        combined.unlink()
+        with patch.object(errors.os, "replace", side_effect=OSError("disk failure")):
+            with self.assertRaises(OSError):
+                self.update([], "migration")
+        self.assertEqual(legacy.read_bytes(), before)
+        self.assertFalse(combined.exists())
+        self.assertEqual(list(self.directory.glob("*.tmp")), [])
+
+    def test_migration_cleanup_retry_keeps_latest_recovery_and_does_not_double_counts(self):
+        self.update([self.item()])
+        old = self.rows()
+        self.update([self.item()], "two", "2026-12-09T14:00:00+08:00")
+        self.update([self.item(success=True)], "three", "2026-12-10T14:00:00+08:00")
+        before = self.rows(None)
+        legacy = self.write_legacy("資料庫", old)
+        unlink = Path.unlink
+        def fail_cleanup(path, *args, **kwargs):
+            if path == legacy:
+                raise PermissionError("legacy file is open")
+            return unlink(path, *args, **kwargs)
+        with patch.object(Path, "unlink", fail_cleanup):
+            with self.assertRaises(PermissionError):
+                self.update([], "migration")
+        self.assertTrue(legacy.exists())
+        self.update([], "migration-retry")
+        self.assertFalse(legacy.exists())
+        self.assertEqual(self.rows(None), before)
 
     def test_deduplicates_batch_preserves_unchecked_and_marks_recovery(self):
         self.update([self.item(), self.item(name="另一資源", resource_key="key-b")])
@@ -82,11 +145,11 @@ class ErrorListTests(unittest.TestCase):
 
     def test_atomic_write_failure_preserves_existing_csv(self):
         self.update([self.item()])
-        before = (self.directory / "資料庫.csv").read_bytes()
+        before = (self.directory / errors.FILENAME).read_bytes()
         with patch.object(errors.os, "replace", side_effect=OSError("disk failure")):
             with self.assertRaises(OSError):
                 self.update([self.item()], "two", "2026-12-09T14:00:00+08:00")
-        self.assertEqual((self.directory / "資料庫.csv").read_bytes(), before)
+        self.assertEqual((self.directory / errors.FILENAME).read_bytes(), before)
         self.assertEqual(list(self.directory.glob("*.tmp")), [])
 
     def test_listing_completion_updates_csv_without_line_or_json_report(self):
@@ -105,7 +168,7 @@ class ErrorListTests(unittest.TestCase):
              patch.object(listing, "check_category", side_effect=check_category), patch("builtins.print"):
             self.assertEqual(listing.main(), 1)
         self.assertEqual(self.rows()[0]["報錯次數"], "1")
-        self.assertEqual(len(list(self.directory.glob("*.csv"))), 4)
+        self.assertEqual(len(list(self.directory.glob("*.csv"))), 1)
 
     def test_runner_imports_saved_resource_results_after_process_timeout(self):
         from LINE通知 import run_and_notify as notify
