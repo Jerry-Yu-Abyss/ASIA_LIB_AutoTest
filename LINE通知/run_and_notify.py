@@ -328,9 +328,20 @@ def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
     if name == "電子資源列表" and isinstance(data, list):
         # 子程序被執行上限終止時，仍將已保存的逐筆結果更新至清單。
         # 正常結束時沿用相同批次，避免重複累計。
-        checked_at = datetime.fromtimestamp(report.stat().st_mtime, TAIPEI_TIMEZONE).isoformat(timespec="seconds")
-        錯誤清單.update(data, report.stem, checked_at=checked_at,
-                      source=str(report.relative_to(ROOT)))
+        try:
+            checked_at = datetime.fromtimestamp(report.stat().st_mtime, TAIPEI_TIMEZONE).isoformat(timespec="seconds")
+            錯誤清單.update(data, report.stem, checked_at=checked_at,
+                          source=str(report.relative_to(ROOT)))
+        except Exception as exc:
+            # 清單寫入或欄位驗證失敗，不得中斷完整報告與 LINE 通知。
+            message = (f"[WARN] 錯誤資源清單 CSV 更新失敗（{type(exc).__name__}）：{exc}；"
+                       "繼續產生報告及 LINE 回報。\n")
+            print(message, end="", flush=True)
+            try:
+                with log.open("a", encoding="utf-8") as log_file:
+                    log_file.write(message)
+            except OSError as log_error:
+                print(f"[WARN] 無法將 CSV 更新警告寫入日誌：{log_error}", file=sys.stderr)
     cases = normalize(name, data, code, fallback)
     if timed_out.is_set():
         # 部分報告可保留通過項目，但不能把尚未測完的項目當成整批完成。

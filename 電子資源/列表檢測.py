@@ -899,10 +899,15 @@ def main() -> int:
     finally:
         try:
             save_results(results, args.report_json)
-            錯誤清單.update(results, error_batch, checked_at=checked_at,
-                          source=str(args.report_json.relative_to(進度.ROOT))
-                          if args.report_json and args.report_json.is_relative_to(進度.ROOT)
-                          else (args.report_json.name if args.report_json else ""))
+            try:
+                錯誤清單.update(results, error_batch, checked_at=checked_at,
+                              source=str(args.report_json.relative_to(進度.ROOT))
+                              if args.report_json and args.report_json.is_relative_to(進度.ROOT)
+                              else (args.report_json.name if args.report_json else ""))
+            except Exception as exc:
+                # CSV 是附加輸出；失敗時保留 JSON 與原始檢測結果，讓主程式繼續回報。
+                print(f"[WARN] 錯誤資源清單 CSV 更新失敗（{type(exc).__name__}）：{exc}；"
+                      "繼續使用原始檢測結果。", flush=True)
         finally:
             try:
                 if driver is not None:
