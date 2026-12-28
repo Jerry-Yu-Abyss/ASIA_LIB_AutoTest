@@ -192,6 +192,7 @@ class ElectronicResourcesTests(unittest.TestCase):
                  patch.object(listing, "open_page", return_value=driver), \
                  patch.object(listing, "load_config", return_value={"username": "example", "password": "example"}), \
                  patch.object(listing, "resolve_captcha_mode", return_value="tesseract"), \
+                 patch.object(listing.錯誤清單, "update"), \
                  patch.object(erm, "login_form", return_value=(form, Mock(), Mock())), \
                  patch.object(erm, "captcha_controls", return_value=(field, image)), \
                  patch.object(erm, "tesseract_command"), \

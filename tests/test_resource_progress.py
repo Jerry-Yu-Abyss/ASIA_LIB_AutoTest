@@ -145,15 +145,85 @@ class ResourceProgressTests(unittest.TestCase):
             self.assertEqual(進度.load(path)["categories"]["資料庫"]["last_completed"], 65)
             self.assertEqual(進度.load(path)["categories"]["電子書"]["last_completed"], 0)
 
-    def test_changed_previous_item_stops_without_advancing(self):
+    def test_missing_or_duplicate_checkpoint_stops_without_advancing(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "progress.json"
             data = 進度.initial()
             進度.advance(data, "電子書", 1, "a" * 64, path)
-            with patch.object(listing, "prepare", return_value=200), patch.object(listing, "item_at", return_value=(Mock(), "改名", "b" * 64)):
-                with self.assertRaisesRegex(RuntimeError, "檢查點不同"):
-                    listing.check_category(Mock(), "電子書", data, [], path)
-            self.assertEqual(進度.load(path)["categories"]["電子書"]["last_completed"], 1)
+            before = path.read_bytes()
+            for pages, message in (({}, "找不到"), ({1: [(29, "原資源")], 2: [(129, "原資源")]}, "多筆")):
+                with self.subTest(message=message), patch.object(listing, "prepare", return_value=200), \
+                     patch.object(listing, "go_to_page"), patch.object(listing, "check_connection") as check, \
+                     patch.object(listing, "checkpoint_matches", side_effect=lambda _, page, *_unused: pages.get(page, [])):
+                    with self.assertRaisesRegex(listing.CheckpointError, message):
+                        listing.check_category(Mock(), "電子書", data, [], path)
+                    check.assert_not_called()
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_relocated_checkpoint_wraps_and_saves_before_checking_next_resource(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "progress.json"
+            data = 進度.initial()
+            category = "資料庫"
+            進度.set_completed(data, category, 118, path)
+            進度.advance(data, category, 119, "a" * 64, path, total=120)
+            output = []
+
+            def check(_driver, _link, _title):
+                record = 進度.load(path)["categories"][category]
+                self.assertEqual(record["last_completed"], 102 if not output else output[-1]["position"])
+                self.assertEqual(record["last_total"], 102)
+                return {"success": True, "status": "HTTP 200"}
+
+            with patch.object(listing, "prepare", return_value=102), \
+                 patch.object(listing, "configured", return_value=True), patch.object(listing, "go_to_page"), \
+                 patch.object(listing, "checkpoint_matches", side_effect=lambda _, page, *_unused:
+                              [(102, "原資源")] if page == 2 else []), \
+                 patch.object(listing, "item_at", side_effect=lambda _, pos: (Mock(), f"資源{pos}", f"{pos:064x}")), \
+                 patch.object(listing, "check_connection", side_effect=check):
+                listing.check_category(Mock(current_url=listing.TARGET_URL), category, data, output, path)
+            self.assertEqual([case["position"] for case in output], [1, 2, 3, 4, 5])
+
+    def test_large_catalog_verifies_uniqueness_by_title_and_uses_unfiltered_position(self):
+        driver = Mock()
+        record = {"last_completed": 101, "last_key": "a" * 64}
+        with patch.object(listing, "go_to_page") as goto, \
+             patch.object(listing, "checkpoint_matches", side_effect=lambda _, page, *_unused:
+                          [(97, "原資源")] if page == 1 else []), \
+             patch.object(listing, "title_checkpoint_count", return_value=1) as title_count:
+            self.assertEqual(listing.recover_checkpoint(driver, "電子書", record, 2, 2000), (97, "原資源"))
+        title_count.assert_called_once_with(driver, "電子書", "原資源", "a" * 64)
+        self.assertEqual([call.args[1] for call in goto.call_args_list], [1, 1])
+
+    def test_large_catalog_reports_multiple_matches_even_when_original_page_has_one(self):
+        with patch.object(listing, "checkpoint_matches", return_value=[(102, "原資源")]), \
+             patch.object(listing, "title_checkpoint_count", return_value=2):
+            with self.assertRaisesRegex(listing.CheckpointError, "多筆"):
+                listing.recover_checkpoint(Mock(), "電子書", {"last_completed": 101, "last_key": "a" * 64},
+                                           2, 2000)
+
+    def test_checkpoint_title_search_matches_when_site_truncates_displayed_title(self):
+        title = "原資源的完整題名與副標題"
+        attributes = {"title": title, "href": "https://erm.asia.edu.tw/er/geter/EB001/"}
+        browse, search = Mock(text=title), Mock(text="原資源的完整題名")
+        for link in (browse, search):
+            link.get_attribute.side_effect = attributes.get
+        key = listing.identity(browse)[1]
+        self.assertNotEqual(listing.identity(search)[1], key)
+        with patch.object(listing, "control_values", return_value=True), \
+             patch.object(listing, "read_total", return_value=1), \
+             patch.object(listing, "visible_resources", return_value=[search]):
+            self.assertEqual(listing.checkpoint_matches(Mock(), 1, 1, key, search_results=True), [(1, title)])
+
+    def test_checkpoint_issue_is_kept_out_of_line_flow_detail(self):
+        issue = "電子書找不到原第 120 筆檢查點的資源識別碼，請檢查清單"
+        raw = {"category": "電子書", "name": "清單或進度檢查", "position": 121, "success": False,
+               "status": "操作未完成", "reason": issue, "checkpoint_issue": issue}
+        cases = notify.normalize("電子資源列表", [raw], 1, notify.SUITES[-1][2])
+        self.assertFalse(cases[0]["resource_record"])
+        detail = notify.detail_message("二 未通過明細", cases)
+        self.assertNotIn("【資源列表｜流程異常】1 件", detail)
+        self.assertNotIn(issue, detail)
 
     def test_completed_result_is_saved_before_progress_and_survives_interruption(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -211,6 +281,7 @@ class ResourceProgressTests(unittest.TestCase):
                      patch.object(listing, "open_page", return_value=driver), \
                      patch.object(listing, "submit_login"), patch.object(listing, "authenticated", return_value=True), \
                      patch.object(listing, "check_category"), \
+                     patch.object(listing.錯誤清單, "update"), \
                      patch.object(listing, "save_results", side_effect=OSError("results disk failure")
                                   if failing_save == "results" else None), \
                      patch.object(trace, "save_summary", side_effect=OSError("summary disk failure")
@@ -302,6 +373,8 @@ class ResourceProgressTests(unittest.TestCase):
                 driver = Mock(current_url="https://erm.asia.edu.tw/er/browse/ir/")
                 with patch.object(listing, "prepare", return_value=total), \
                      patch.object(listing, "configured", return_value=True), \
+                     patch.object(listing, "checkpoint_matches", side_effect=lambda _, page, _total, key:
+                                  [(int(key, 16), str(int(key, 16)))]), \
                      patch.object(listing, "go_to_page") as navigate, \
                      patch.object(listing, "item_at", side_effect=lambda _, p: (p, str(p), f"{p:064x}")), \
                      patch.object(listing, "check_connection", return_value={
@@ -418,7 +491,7 @@ class ResourceProgressTests(unittest.TestCase):
             ("未檢查", "找不到資源入口", "需要人工測試"),
         ):
             with self.subTest(status=status, note=note):
-                failed = notify.normalize("電子資源列表", [{"category": "資料庫", "position": 1,
+                failed = notify.normalize("電子資源列表", [{"category": "資料庫", "position": 1, "name": "測試資源",
                     "success": False, "status": status, "connection_note": note}], 1, fallback)
                 self.assertFalse(failed[0]["passed"])
                 self.assertIn(f"連線註解：{expected}", notify.detail_message("失敗", failed))

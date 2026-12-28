@@ -1,11 +1,12 @@
 import json
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -54,6 +55,14 @@ class LineRunnerTests(unittest.TestCase):
             [script for _, script, _ in notify.SUITES],
             ["館藏查詢.py", "網路書店推薦.py", "我的書房.py", "新書輪播.py", "列表檢測.py"],
         )
+
+    def test_resource_suite_passes_shared_csv_batch_only_when_report_is_specified(self):
+        report = Path("reports") / "20261228_列表檢測.json"
+        command = notify.suite_command(notify.SUITES[-1], report=report)
+        self.assertEqual(command[command.index("--error-batch") + 1], report.stem)
+        self.assertNotIn("--error-batch", notify.suite_command(notify.SUITES[-1]))
+        for suite in notify.SUITES[:-1]:
+            self.assertNotIn("--error-batch", notify.suite_command(suite, report=report))
 
     def test_only_one_suite_still_sends_three_line_messages(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -359,7 +368,7 @@ class LineRunnerTests(unittest.TestCase):
         runs.append({"name": "電子資源登入", "code": 1, "cases": [{"suite": "電子資源登入",
                      "name": "登入診斷", "passed": False, "reason": "未能確認成功"}]})
         messages = notify.build_messages(runs, datetime(2026, 12, 7, 8, 59, tzinfo=timezone.utc))
-        self.assertEqual(messages[0], "一 圖書館 | 測試摘要\n時間：2026-12-07 16:59\n"
+        self.assertEqual(messages[0].split("\n電子資源本次報錯：", 1)[0], "一 圖書館 | 測試摘要\n時間：2026-12-07 16:59\n"
                                      "整體：5/5 項通過\n1-1 iNspire關鍵字✅\n1-2 iNspire網路書店推薦✅\n"
                                      "1-3 iNspire我的書房✅\n1-4 iNspire新書輪播✅\n2-1 ERM資源列表✅")
         self.assertNotIn("電子資源登入", "\n".join(messages))
@@ -441,16 +450,17 @@ class LineRunnerTests(unittest.TestCase):
                 for suite, code, cases in zip(notify.SUITES, (0, 1, 0, 0, 1),
                                               (catalog, bookstore, shelf, covers, resources))]
         summary, failed, passed = notify.build_messages(runs, datetime(2026, 11, 30, 7, 5, tzinfo=timezone.utc))
-        self.assertEqual(summary, "一 圖書館 | 測試摘要\n時間：2026-11-30 15:05\n"
+        self.assertEqual(summary.split("\n電子資源本次報錯：", 1)[0], "一 圖書館 | 測試摘要\n時間：2026-11-30 15:05\n"
                                   "整體：3/5 項通過\n1-1 iNspire關鍵字✅\n1-2 iNspire網路書店推薦❌\n"
                                   "1-3 iNspire我的書房✅\n1-4 iNspire新書輪播✅\n2-1 ERM資源列表❌")
         self.assertTrue(failed.startswith("二 未通過明細\n\n1 ❌【網路書店推薦】1 筆"))
         self.assertIn("1-1 英文 health", failed)
         self.assertIn("英文 health\n第 1 筆｜書名：Health 1\n原因：", failed)
         self.assertNotIn("Health 5", failed)
-        self.assertIn("2 ❌【資源列表】3 筆\n\n2-1 電子期刊\n第 11 筆 清單或進度檢查\n連線註解：", failed)
-        self.assertIn("2-2 電子書", failed)
-        self.assertIn("2-3 網路資源", failed)
+        self.assertNotIn("2 ❌【資源列表｜流程異常】3 件\n\n2-1 電子期刊\n第 11 筆 清單或進度檢查\n連線註解：", failed)
+        self.assertNotIn("電子資源本次報錯：0 筆；流程異常：3 件", summary)
+        self.assertNotIn("2-2 電子書", failed)
+        self.assertNotIn("2-3 網路資源", failed)
         self.assertTrue(passed.startswith("三 通過明細\n\n1 ✅【關鍵字】2 筆"))
         self.assertIn("1-1 中文 管理\n[通過] 第 1 筆｜書名：書1", passed)
         self.assertIn("1-2 英文 history", passed)
@@ -460,6 +470,181 @@ class LineRunnerTests(unittest.TestCase):
         self.assertTrue(passed.endswith("5 ✅【新書輪播】1 筆\n\n5-1 110 筆封面正常"))
         self.assertNotIn("1. ", passed)
         self.assertNotIn("（2/3）", failed)
+
+    def test_repeated_resource_failures_keep_each_csv_sequence_and_separate_flow_errors(self):
+        item = {"category": "資料庫", "position": 1, "name": "同一資源", "resource_key": "key-a",
+                "success": False, "status": "HTTP 403", "http_status": 403}
+        cases = notify.normalize("電子資源列表", [item, None,
+            {**item, "success": True, "status": "HTTP 200"}, item,
+            {"category": "資料庫", "name": "清單或進度檢查", "success": False, "reason": "清單失效"},
+        ], 1, notify.SUITES[-1][2])
+        failures = [case for case in cases if not case["passed"] and case["resource_record"]]
+        self.assertEqual([case["result_sequence"] for case in failures], [1, 4])
+        run = {"name": "電子資源列表", "code": 1, "cases": cases,
+               "error_list": {"saved": True, "batch": "batch-a", "failure_count": 2,
+                              "batch_rows": 2, "total_rows": 12}}
+        summary, failed, passed = notify.build_messages([run], datetime.now(timezone.utc))
+        self.assertNotIn("電子資源本次報錯：2 筆；流程異常：1 件", summary)
+        self.assertNotIn("報錯批次：batch-a", summary)
+        self.assertNotIn("CSV 本批次：2 列；CSV 累計：12 列", summary)
+        self.assertNotIn("CSV 對帳：一致", summary)
+        self.assertIn("【資源列表】2 筆", failed)
+        self.assertNotIn("【資源列表｜流程異常】1 件", failed)
+        self.assertEqual(failed.count("同一資源"), 2)
+        self.assertNotIn("批次內序號：1", failed)
+        self.assertNotIn("批次內序號：4", failed)
+        self.assertNotIn("批次內序號：5", failed)
+        self.assertIn("同一資源", passed)
+
+    def test_runner_saves_csv_reconciliation_status_in_combined_report_and_line(self):
+        item = {"category": "電子書", "position": 3, "name": "重複資源", "resource_key": "key-a",
+                "success": False, "status": "HTTP 404", "http_status": 404}
+
+        def start_process(command, **_kwargs):
+            report = Path(command[command.index("--report-json") + 1])
+            report.write_text(json.dumps([item, item]), encoding="utf-8")
+            process = Mock()
+            process.__enter__ = Mock(return_value=process)
+            process.__exit__ = Mock(return_value=False)
+            process.stdout = []
+            process.wait.return_value = 1
+            return process
+
+        def save_csv(_data, batch, **_kwargs):
+            return {"batch": batch, "failure_count": 2, "batch_rows": 2, "total_rows": 6}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(notify, "ROOT", root), patch.object(notify, "REPORT_DIR", root), \
+                 patch.object(notify.subprocess, "Popen", side_effect=start_process), \
+                 patch.object(notify, "Timer"), patch.object(notify.錯誤清單, "update", side_effect=save_csv) as update, \
+                 patch.object(notify, "load_line_config", return_value=("token", USER_ID)), \
+                 patch.object(notify, "send_line_messages") as send, \
+                 patch.object(sys, "argv", ["run_and_notify", "--only", "電子資源列表"]), \
+                 redirect_stdout(StringIO()):
+                self.assertEqual(notify.main(), 1)
+            run = json.loads(next(root.glob("*_完整報告.json")).read_text(encoding="utf-8"))[0]
+            status = run["error_list"]
+            self.assertEqual(status, {"saved": True, "batch": update.call_args.args[1],
+                                      "failure_count": 2, "batch_rows": 2, "total_rows": 6})
+            self.assertEqual(update.call_args.args[0], [item, item])
+            messages = send.call_args.args[2]
+            self.assertNotIn("電子資源本次報錯：2 筆", messages[0])
+            self.assertNotIn("CSV 本批次：2 列", messages[0])
+            self.assertNotIn(f"報錯批次：{status['batch']}", messages[0])
+            self.assertNotIn("CSV 對帳：一致", messages[0])
+            self.assertNotIn("批次內序號：2", messages[1])
+
+    def test_csv_failure_is_local_only_and_keeps_failures_and_local_report(self):
+        item = {"category": "電子期刊", "position": 4, "name": "期刊", "resource_key": "journal",
+                "success": False, "status": "HTTP 403", "http_status": 403}
+
+        def start_process(command, **_kwargs):
+            report = Path(command[command.index("--report-json") + 1])
+            report.write_text(json.dumps([item]), encoding="utf-8")
+            process = Mock()
+            process.__enter__ = Mock(return_value=process)
+            process.__exit__ = Mock(return_value=False)
+            process.stdout = []
+            process.wait.return_value = 1
+            return process
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(notify, "ROOT", root), patch.object(notify, "REPORT_DIR", root), \
+                 patch.object(notify.subprocess, "Popen", side_effect=start_process), \
+                 patch.object(notify, "Timer"), \
+                 patch.object(notify.錯誤清單, "update", side_effect=PermissionError("CSV is open")), \
+                 patch.object(notify, "load_line_config", return_value=("token", USER_ID)), \
+                 patch.object(notify, "send_line_messages") as send, \
+                 patch.object(sys, "argv", ["run_and_notify", "--only", "電子資源列表"]), \
+                 redirect_stdout(StringIO()):
+                self.assertEqual(notify.main(), 1)
+            run = json.loads(next(root.glob("*_完整報告.json")).read_text(encoding="utf-8"))[0]
+            self.assertFalse(run["error_list"]["saved"])
+            self.assertIn("PermissionError", run["error_list"]["error"])
+            messages = send.call_args.args[2]
+            self.assertEqual(len(messages), 3)
+            self.assertNotIn("電子資源本次報錯：1 筆", messages[0])
+            self.assertNotIn("CSV 尚未同步", messages[0])
+            self.assertNotIn("PermissionError", messages[0])
+            self.assertNotIn("CSV 對帳：一致", messages[0])
+            self.assertIn("期刊", messages[1])
+
+    def test_missing_resource_report_is_unsynchronized_flow_error(self):
+        process = Mock()
+        process.__enter__ = Mock(return_value=process)
+        process.__exit__ = Mock(return_value=False)
+        process.stdout = []
+        process.wait.return_value = 1
+        status = {}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(notify, "ROOT", root), patch.object(notify, "REPORT_DIR", root), \
+                 patch.object(notify.subprocess, "Popen", return_value=process), \
+                 patch.object(notify, "Timer"), patch.object(notify.錯誤清單, "update") as update, \
+                 redirect_stdout(StringIO()):
+                _, cases, _ = notify.run_suite(notify.SUITES[-1], None, 180, 1800, "missing",
+                                              error_list_status=status)
+        update.assert_not_called()
+        self.assertFalse(status["saved"])
+        self.assertEqual(status["batch"], "missing_列表檢測")
+        self.assertTrue(all(not case["resource_record"] for case in cases))
+        summary, failed, _ = notify.build_messages([
+            {"name": "電子資源列表", "code": 1, "cases": cases, "error_list": status}
+        ], datetime.now(timezone.utc))
+        self.assertNotIn("電子資源本次報錯：0 筆；流程異常：1 件", summary)
+        self.assertNotIn("CSV 尚未同步", summary)
+        self.assertNotIn("【資源列表｜流程異常】1 件", failed)
+
+    def test_csv_count_mismatch_is_kept_out_of_line(self):
+        item = {"category": "資料庫", "position": 1, "name": "資源", "success": False, "status": "HTTP 403"}
+        cases = notify.normalize("電子資源列表", [item, item], 1, notify.SUITES[-1][2])
+        for counts in ((1, 2), (2, 1)):
+            with self.subTest(counts=counts):
+                run = {"name": "電子資源列表", "code": 1, "cases": cases,
+                       "error_list": {"saved": True, "batch": "batch", "batch_rows": counts[0],
+                                      "failure_count": counts[1], "total_rows": 8}}
+                summary = notify.build_messages([run], datetime.now(timezone.utc))[0]
+                self.assertNotIn("CSV 筆數不一致", summary)
+                self.assertNotIn("CSV 對帳：一致", summary)
+
+    def test_local_reconciliation_logs_errors_and_line_preserves_original_format(self):
+        item = {"category": "電子書", "position": 120, "name": "測試電子書", "success": False,
+                "status": "HTTP 503", "http_status": 503}
+        cases = notify.normalize("電子資源列表", [item], 1, notify.SUITES[-1][2])
+        run = {"name": "電子資源列表", "code": 1, "cases": cases,
+               "error_list": {"batch": "private-batch", "saved": False, "error": "PermissionError"}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "run.log"
+            notify.write_reconciliation_log(run, log)
+            saved = json.loads(log.read_text(encoding="utf-8").split("[RECONCILE] ")[1])
+            self.assertFalse(saved["counts_match"])
+            self.assertEqual(saved["csv"]["error"], "PermissionError")
+            command = notify.suite_command(notify.SUITES[-1], progress_file=root / "progress.json")
+            self.assertEqual(command[command.index("--progress-file") + 1], str(root / "progress.json"))
+        messages = notify.build_messages([run], datetime(2026, 12, 28, 3, tzinfo=timezone.utc))
+        self.assertEqual(messages[0], "一 圖書館 | 測試摘要\n時間：2026-12-28 11:00\n整體：0/1 項通過\n2-1 ERM資源列表❌")
+        self.assertIn("【資源列表】1 筆", messages[1])
+        self.assertIn("連線註解：HTTP 503 (服務暫時無法使用)", messages[1])
+        for internal in ("private-batch", "PermissionError", "CSV", "批次內序號", "流程異常", "電子資源本次報錯"):
+            self.assertNotIn(internal, "\n".join(messages))
+
+    def test_truncated_resource_details_keep_total_counts_and_report_hint(self):
+        item = {"category": "資料庫", "position": 1, "name": "長名稱" * 50,
+                "success": False, "status": "HTTP 403"}
+        cases = notify.normalize("電子資源列表", [item] * 100, 1, notify.SUITES[-1][2])
+        run = {"name": "電子資源列表", "code": 1, "cases": cases,
+               "error_list": {"saved": True, "batch": "batch", "failure_count": 100,
+                              "batch_rows": 100, "total_rows": 150}}
+        messages = notify.build_messages([run], datetime.now(timezone.utc))
+        self.assertNotIn("電子資源本次報錯：100 筆", messages[0])
+        self.assertNotIn("CSV 本批次：100 列", messages[0])
+        self.assertIn("【資源列表】100 筆", messages[1])
+        self.assertIn("超過 LINE 字數上限", messages[1])
+        self.assertIn("JSON 報告", messages[1])
+        self.assertTrue(all(notify.message_length(message) <= notify.LIMIT for message in messages))
 
     def test_report_limits_include_emoji_and_explain_omitted_cases(self):
         cases = [{"suite": "館藏查詢", "name": "書" * 100, "passed": True, "reason": ""}

@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from selenium.common.exceptions import (ElementClickInterceptedException, ElementNotInteractableException,
                                         InvalidSessionIdException,
@@ -46,6 +46,7 @@ POLL_SECONDS = 0.2
 AUTH_WAIT_SECONDS = 100
 RESOURCE_STABLE_SECONDS = 3
 SERVICE_RETRY_SECONDS = 5
+CHECKPOINT_TITLE_SEARCH_MIN_PAGES = 10
 
 RESOURCE_STATE_SCRIPT = """
 const n=performance.getEntriesByType('navigation')[0];
@@ -295,13 +296,15 @@ def control_values(driver) -> bool:
 
 
 @observed("設定列表")
-def select_controls(driver) -> int:
+def select_controls(driver, *, allow_duplicate_keys: bool = False, allow_empty: bool = False) -> int:
     set_dropdown(driver, 1, SORT_VALUE, "排序")
     set_dropdown(driver, 2, str(PER_PAGE), "每頁筆數")
     choose_list_view(driver)
+    if allow_empty and read_total(driver) == 0:
+        return 0
     total = result_total(driver)
     if total > PER_PAGE:
-        go_to_page(driver, 1)
+        go_to_page(driver, 1, allow_duplicate_keys=allow_duplicate_keys)
     try:
         WebDriverWait(driver, 20).until(
             lambda d: len(visible_resources(d)) == min(read_total(d) or total, PER_PAGE))
@@ -311,7 +314,8 @@ def select_controls(driver) -> int:
         WebDriverWait(driver, 20).until(control_values)
     except TimeoutException:
         raise RuntimeError("切換列表後排序或每頁顯示設定未保留")
-    validate_page(driver)
+    if not allow_duplicate_keys:
+        validate_page(driver)
     return total
 
 
@@ -379,9 +383,10 @@ def result_total(driver) -> int:
         raise RuntimeError("無法讀取清單總筆數，已停止以免使用過期結果")
 
 
-def identity(link) -> tuple[str, str]:
+def identity(link, *, prefer_full_title: bool = False) -> tuple[str, str]:
     """用每筆 .link-main 的名稱與識別資料保護下一次的接續位置。"""
-    title = (link.text.strip() or link.get_attribute("title") or link.get_attribute("aria-label") or "").strip()
+    full_title = link.get_attribute("title") if prefer_full_title else None
+    title = (full_title or link.text.strip() or link.get_attribute("title") or link.get_attribute("aria-label") or "").strip()
     stable = (link.get_attribute("data-id") or link.get_attribute("data-article-id")
               or link.get_attribute("href") or "").strip()
     if not title or not stable:
@@ -442,7 +447,7 @@ def page_input(driver):
 
 
 @observed("切換頁碼")
-def go_to_page(driver, page: int) -> None:
+def go_to_page(driver, page: int, *, allow_duplicate_keys: bool = False) -> None:
     wait_ui_ready(driver, f"第{page}頁切換前")
     if page == 1 and result_total(driver) <= PER_PAGE:
         return
@@ -469,22 +474,29 @@ def go_to_page(driver, page: int) -> None:
         WebDriverWait(driver, 20, poll_frequency=POLL_SECONDS).until(page_loaded)
     except TimeoutException:
         raise RuntimeError(f"無法確認已切換到第 {page} 頁") from None
-    validate_page(driver)
+    if not allow_duplicate_keys:
+        validate_page(driver)
 
 
 @observed("準備分類列表")
-def prepare(driver, category: str, position: int) -> int:
+def prepare(driver, category: str, position: int, *, has_checkpoint: bool = False) -> int:
     stage = "進入分類"
     try:
         open_category(driver, category)
         stage = "設定列表"
-        total = select_controls(driver)
+        total = select_controls(driver, allow_duplicate_keys=has_checkpoint, allow_empty=has_checkpoint)
+        if not total:
+            raise CheckpointError(f"{category}目前沒有資源，找不到原第 {position} 筆檢查點的資源識別碼")
         if position > total:
-            raise RuntimeError(f"第 {position} 筆超出目前 {total} 筆，請檢查進度")
+            if not has_checkpoint:
+                raise RuntimeError(f"第 {position} 筆超出目前 {total} 筆，請檢查進度")
+            position = total
         if position > PER_PAGE:
             stage = "切換頁碼"
-            go_to_page(driver, (position - 1) // PER_PAGE + 1)
+            go_to_page(driver, (position - 1) // PER_PAGE + 1, allow_duplicate_keys=has_checkpoint)
         return total
+    except CheckpointError:
+        raise
     except Exception as exc:
         detail = (str(exc).splitlines() or [type(exc).__name__])[0]
         event("preparation_failure", category=category, stage=stage,
@@ -501,6 +513,107 @@ def configured(driver, page: int) -> bool:
         return bool(visible_resources(driver))
     except StaleElementReferenceException:
         return False
+
+
+class CheckpointError(RuntimeError):
+    """目前清單無法確認唯一的已測資源。"""
+
+
+def checkpoint_matches(driver, page: int, total: int, key: str, *, search_results: bool = False) -> list[tuple[int, str]]:
+    wait_ui_ready(driver, f"第{page}頁檢查點比對")
+    offset = (page - 1) * PER_PAGE
+    expected = min(total - offset, PER_PAGE)
+
+    def read_page(current):
+        try:
+            if not control_values(current) or read_total(current) != total:
+                return None
+            if total > PER_PAGE and page_input(current).get_attribute("value") != str(page):
+                return None
+            links = visible_resources(current)
+            if len(links) != expected:
+                return None
+            if not search_results:
+                return tuple(identity(link) for link in links)
+            # 題名搜尋可能截短可見名稱，保留完整題名與原識別資料來核對。
+            rows = []
+            for link in links:
+                full_identity = identity(link, prefer_full_title=True)
+                rows.append(full_identity if full_identity[1] == key else identity(link))
+            return tuple(rows)
+        except StaleElementReferenceException:
+            return None
+
+    try:
+        rows = WebDriverWait(driver, 20, poll_frequency=POLL_SECONDS).until(read_page)
+    except TimeoutException:
+        raise CheckpointError(f"清單更新或載入未完成，無法核對第 {page} 頁的檢查點") from None
+    return [(offset + index, title) for index, (title, found_key) in enumerate(rows, 1) if found_key == key]
+
+
+def title_checkpoint_count(driver, category: str, title: str, key: str) -> int:
+    """用網站的題名查詢縮小範圍，每筆仍以原資源識別碼比對。"""
+    code = CATEGORY_PATHS[category].rstrip("/").rsplit("/", 1)[1]
+    search_path = f"/er/search/{code}/"
+    params = urlencode({"query_term": title, "query_field": "ti", "query_op": "", "match_type": "phrase",
+                        "order_by": SORT_VALUE})
+    origin = driver.current_window_handle
+    driver.switch_to.new_window("tab")
+    try:
+        driver.get(f"https://{HOST}{search_path}?{params}")
+        WebDriverWait(driver, 20).until(lambda d: same_site(d.current_url)
+                                        and urlsplit(d.current_url).path == search_path
+                                        and read_total(d) is not None)
+        wait_ui_ready(driver, "檢查點題名查詢")
+        if read_total(driver) == 0:
+            return 0
+        total = select_controls(driver, allow_duplicate_keys=True, allow_empty=True)
+        count = 0
+        for page in range(1, (total + PER_PAGE - 1) // PER_PAGE + 1):
+            if page > 1:
+                go_to_page(driver, page, allow_duplicate_keys=True)
+            count += len(checkpoint_matches(driver, page, total, key, search_results=True))
+            if count > 1:
+                break
+        return count
+    except TimeoutException as exc:
+        raise CheckpointError(f"{category}題名查詢逾時，無法確認檢查點是否唯一") from exc
+    finally:
+        driver.close()
+        driver.switch_to.window(origin)
+
+
+def recover_checkpoint(driver, category: str, record: dict, page: int, total: int) -> tuple[int, str]:
+    last, key = record["last_completed"], record["last_key"]
+    pages = (total - 1) // PER_PAGE + 1
+    by_distance = sorted(range(1, pages + 1), key=lambda candidate: abs(candidate - page))
+    matches = []
+    title_count = None
+    for candidate in by_distance:
+        if candidate != page:
+            go_to_page(driver, candidate, allow_duplicate_keys=True)
+        matches.extend(checkpoint_matches(driver, candidate, total, key))
+        if len(matches) > 1:
+            break
+        if pages >= CHECKPOINT_TITLE_SEARCH_MIN_PAGES and title_count is None:
+            title = matches[0][1] if matches else record.get("last_title")
+            if title:
+                title_count = title_checkpoint_count(driver, category, title, key)
+                if title_count > 1 or (title_count == 0 and not matches):
+                    break
+        if matches and title_count == 1:
+            break
+
+    if len(matches) > 1 or (title_count or 0) > 1:
+        raise CheckpointError(f"{category}原第 {last} 筆檢查點找到多筆相同資源識別碼，請檢查清單")
+    if not matches:
+        raise CheckpointError(f"{category}找不到原第 {last} 筆檢查點的資源識別碼，請檢查清單")
+    position, title = matches[0]
+    found_page = (position - 1) // PER_PAGE + 1
+    go_to_page(driver, found_page, allow_duplicate_keys=True)
+    if checkpoint_matches(driver, found_page, total, key) != [(position, title)]:
+        raise CheckpointError(f"{category}清單在核對檢查點期間變動，請重新檢測")
+    return position, title
 
 
 def opened_page(driver, origin: str, handles: set[str]) -> bool:
@@ -768,14 +881,21 @@ def check_category(driver, category: str, data: dict, output: list[dict], path: 
                    report_path: Path | None = None) -> None:
     record = data["categories"][category]
     last = record["last_completed"]
-    total = prepare(driver, category, last or 1)
+    stored_key = record["last_key"]
+    total = prepare(driver, category, last or 1, has_checkpoint=bool(stored_key))
+    current_page = (max(1, min(last, total)) - 1) // PER_PAGE + 1
+    if stored_key:
+        matches = checkpoint_matches(driver, current_page, total, stored_key)
+        if len(matches) > 1 or not matches or matches[0][0] != last:
+            print(f"{category}第 {last} 筆檢查點不符，正在用資源識別碼重新定位。", flush=True)
+            previous = last
+            last, title = recover_checkpoint(driver, category, record, current_page, total)
+            進度.relocate(data, category, last, stored_key, path, total=total, title=title)
+            current_page = (last - 1) // PER_PAGE + 1
+            event("recovery", description="檢查點已重新定位", category=category, previous=previous, position=last)
+            print(f"{category}檢查點已從第 {previous} 筆移至第 {last} 筆。", flush=True)
     start = last % total + 1
-    if record["last_key"]:
-        _, _, key = item_at(driver, last)
-        if key != record["last_key"]:
-            raise RuntimeError(f"{category} 第 {last} 筆內容與上次檢查點不同，未往下測試；請在 GUI 檢查進度")
     print(f"{category}：本次從第 {start} 筆開始，最多測試 {PER_RUN} 筆。", flush=True)
-    current_page = (last - 1) // PER_PAGE + 1 if last else 1
     for offset in range(PER_RUN):
         position = (last + offset) % total + 1
         page = (position - 1) // PER_PAGE + 1
@@ -833,7 +953,7 @@ def check_category(driver, category: str, data: dict, output: list[dict], path: 
         if uninspected:
             # 找不到連線入口或無法完成操作時保留該筆；已取得連線失敗狀態則記錄並接續。
             break
-        進度.advance(data, category, position, key, path, total=total)
+        進度.advance(data, category, position, key, path, total=total, title=title)
 
 
 def main() -> int:
@@ -844,6 +964,7 @@ def main() -> int:
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--report-json", type=Path)
+    parser.add_argument("--error-batch", help=argparse.SUPPRESS)
     parser.add_argument("--operation-log", type=Path, help="操作時間軸 JSONL；預設隨報告另存")
     parser.add_argument("--progress-file", type=Path, help="使用獨立進度檔進行重現測試")
     args = parser.parse_args()
@@ -857,7 +978,8 @@ def main() -> int:
         if args.report_json else Path(__file__).resolve().parents[1] / ".local" / "reports" /
         f"{datetime.now():%Y%m%d_%H%M%S_%f}_列表操作.jsonl")
     trace = OperationTrace(operation_path)
-    error_batch = args.report_json.stem if args.report_json else operation_path.stem
+    # 正式執行器指定父子程序共用的批次；獨立執行即使重用報告檔名也屬新批次。
+    error_batch = args.error_batch or f"{(args.report_json or operation_path).stem}_{datetime.now():%Y%m%d_%H%M%S_%f}"
     checked_at = datetime.now(錯誤清單.TAIPEI).isoformat(timespec="seconds")
     token = ACTIVE.set(trace)
     progress_path = args.progress_file or 進度.PROGRESS_FILE
@@ -884,11 +1006,15 @@ def main() -> int:
                 except Exception as exc:
                     reason = (str(exc).splitlines() or [type(exc).__name__])[0]
                     event("category_failure", category=category, error_type=type(exc).__name__)
-                    results.append(normalize_manual_result({"category": category, "position": 進度.next_position(data["categories"][category]),
-                                    "name": "清單或進度檢查", "success": False, "status": "操作未完成",
-                                    "reason": reason, "url": TARGET_URL}))
+                    failure = {"category": category, "position": 進度.next_position(data["categories"][category]),
+                               "name": "清單或進度檢查", "success": False, "status": "操作未完成",
+                               "reason": reason, "url": TARGET_URL}
+                    if isinstance(exc, CheckpointError):
+                        failure["checkpoint_issue"] = reason
+                    results.append(normalize_manual_result(failure))
                     save_results(results, args.report_json)
-                    print(f"[MANUAL] {category}：{MANUAL_TEST}", flush=True)
+                    detail = f"（{reason}）" if isinstance(exc, CheckpointError) else ""
+                    print(f"[MANUAL] {category}：{MANUAL_TEST}{detail}", flush=True)
                     if browser_session_lost(exc):
                         break
     except Exception as exc:

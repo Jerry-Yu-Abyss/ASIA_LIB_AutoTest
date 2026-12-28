@@ -34,6 +34,7 @@ def validate(data: object) -> dict:
         if not isinstance(record, dict) or type(record.get("last_completed")) is not int or record["last_completed"] < 0:
             raise ValueError(f"{name} 的已測筆數必須是非負整數")
         key = record.get("last_key")
+        title = record.get("last_title")
         total = record.get("last_total")
         if total is not None and (type(total) is not int or total <= 0 or record["last_completed"] > total):
             raise ValueError(f"{name} 的清單總筆數不正確")
@@ -42,6 +43,8 @@ def validate(data: object) -> dict:
             raise ValueError(f"{name} 的檢查點格式不正確")
         if key and record["last_completed"] == 0:
             raise ValueError(f"{name} 的檢查點與筆數不一致")
+        if title is not None and (not key or not isinstance(title, str) or not title.strip()):
+            raise ValueError(f"{name} 的檢查點題名格式不正確")
     return data
 
 
@@ -104,20 +107,31 @@ def next_position(record: dict) -> int:
 
 
 def advance(data: dict, category: str, position: int, key: str, path: Path = PROGRESS_FILE,
-            *, total: int | None = None) -> None:
+            *, total: int | None = None, title: str | None = None) -> None:
     record = data["categories"][category]
     expected = 1 if record["last_completed"] == total else record["last_completed"] + 1
     if position != expected:
         raise RuntimeError(f"{category} 進度不連續，未寫入檢查點")
-    record.update(last_completed=position, last_key=key, last_total=total,
+    record.update(last_completed=position, last_key=key, last_title=title, last_total=total,
                   updated_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"))
     save(data, path)
+
+
+def relocate(data: dict, category: str, position: int, key: str, path: Path, *, total: int, title: str) -> None:
+    """保存同一個已測資源的新位置，讓下次檢查依新順序接續。"""
+    record = data["categories"][category]
+    if not key or record["last_key"] != key or not 1 <= position <= total:
+        raise ValueError(f"{category} 的新檢查點與原資源不一致")
+    relocated = dict(record, last_completed=position, last_total=total, last_title=title,
+                     updated_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"))
+    save({**data, "categories": {**data["categories"], category: relocated}}, path)
+    record.update(relocated)
 
 
 def set_completed(data: dict, category: str, count: int, path: Path = PROGRESS_FILE) -> None:
     """人工指定下次起點；清除舊清單的比對檢查點。"""
     if category not in CATEGORIES or type(count) is not int or count < 0:
         raise ValueError("分類或筆數不正確")
-    data["categories"][category].update(last_completed=count, last_key=None, last_total=None,
+    data["categories"][category].update(last_completed=count, last_key=None, last_title=None, last_total=None,
                                          updated_at=datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"))
     save(data, path)

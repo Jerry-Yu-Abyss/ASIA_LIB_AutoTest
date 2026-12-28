@@ -199,10 +199,11 @@ def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
         case = {"suite": name, "name": "執行或資料擷取", "passed": False,
                 "reason": "未產生完整報告，請查本機紀錄", "url": fallback}
         if name == "電子資源列表":
-            case.update(status=MANUAL_TEST, original_reason=case["reason"], reason=MANUAL_TEST)
+            case.update(status=MANUAL_TEST, original_reason=case["reason"], reason=MANUAL_TEST,
+                        resource_record=False, result_sequence=None)
         return [case]
     cases = []
-    for item in data:
+    for result_sequence, item in enumerate(data, start=1):
         if not isinstance(item, dict):
             continue
         if name == "館藏查詢":
@@ -240,7 +241,8 @@ def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
                 if field in item:
                     case[field] = item[field]
             case.update(category=short(item.get("category"), 30), position=item.get("position", "?"),
-                        resource_name=short(item.get("name"), 65))
+                        resource_name=short(item.get("name"), 65),
+                        resource_record=錯誤清單.is_resource_result(item), result_sequence=result_sequence)
         if name in ("館藏查詢", "網路書店推薦"):
             case["books"] = []
             for position in (1, 5, 10):
@@ -256,16 +258,23 @@ def normalize(name: str, data: object, code: int, fallback: str) -> list[dict]:
     if code != 0 and cases and all(c["passed"] for c in cases):
         cases.append({"suite": name, "name": "程式結束狀態", "passed": False,
                       "reason": "結束碼異常，請查本機紀錄", "url": fallback})
+        if name == "電子資源列表":
+            cases[-1].update(resource_record=False, result_sequence=None)
     return cases or normalize(name, None, code, fallback)
 
 def suite_command(suite: tuple[str, str, str], *, headless: bool = False, report: Path | None = None,
-                 seed: int | None = None, timeout: int = DEFAULT_TIMEOUT, captcha_dialog: bool = False) -> list[str]:
+                 seed: int | None = None, timeout: int = DEFAULT_TIMEOUT, captcha_dialog: bool = False,
+                 progress_file: Path | None = None) -> list[str]:
     name, script, _ = suite
     module = f"{'電子資源' if name.startswith('電子資源') else '圖書館.檢測功能'}.{Path(script).stem}"
     cmd = [sys.executable, "-u", "-m", module,
            "--captcha-dialog" if captcha_dialog and name == "電子資源登入" else "--non-interactive"]
     if report is not None:
         cmd += ["--report-json", str(report)]
+        if name == "電子資源列表":
+            cmd += ["--error-batch", report.stem]
+    if progress_file is not None and name == "電子資源列表":
+        cmd += ["--progress-file", str(progress_file)]
     if headless:
         cmd.append("--headless")
     if name in ("網路書店推薦", "我的書房", "電子資源列表", "電子資源登入"):
@@ -276,12 +285,17 @@ def suite_command(suite: tuple[str, str, str], *, headless: bool = False, report
 
 
 def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
-              max_runtime: int, stamp: str, headless: bool = False) -> tuple[int, list[dict], Path]:
+              max_runtime: int, stamp: str, headless: bool = False, *,
+              error_list_status: dict | None = None, progress_file: Path | None = None) -> tuple[int, list[dict], Path]:
     name, script, fallback = suite
     stem = f"{stamp}_{Path(script).stem}"
     report = REPORT_DIR / f"{stem}.json"
     log = REPORT_DIR / f"{stem}.log"
-    cmd = suite_command(suite, headless=headless, report=report, seed=seed, timeout=timeout)
+    if name == "電子資源列表" and error_list_status is not None:
+        error_list_status.clear()
+        error_list_status.update(batch=report.stem, saved=False, error="未產生可同步的電子資源報告")
+    cmd = suite_command(suite, headless=headless, report=report, seed=seed, timeout=timeout,
+                        progress_file=progress_file)
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     connection_error = False
@@ -330,9 +344,14 @@ def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
         # 正常結束時沿用相同批次，避免重複累計。
         try:
             checked_at = datetime.fromtimestamp(report.stat().st_mtime, TAIPEI_TIMEZONE).isoformat(timespec="seconds")
-            錯誤清單.update(data, report.stem, checked_at=checked_at,
-                          source=str(report.relative_to(ROOT)))
+            saved = 錯誤清單.update(data, report.stem, checked_at=checked_at,
+                                    source=str(report.relative_to(ROOT)))
+            if error_list_status is not None:
+                error_list_status.clear()
+                error_list_status.update(saved, saved=True)
         except Exception as exc:
+            if error_list_status is not None:
+                error_list_status.update(saved=False, error=f"{type(exc).__name__}：{short(exc, 120)}")
             # 清單寫入或欄位驗證失敗，不得中斷完整報告與 LINE 通知。
             message = (f"[WARN] 錯誤資源清單 CSV 更新失敗（{type(exc).__name__}）：{exc}；"
                        "繼續產生報告及 LINE 回報。\n")
@@ -350,6 +369,8 @@ def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
                       "reason": MANUAL_TEST, "status": MANUAL_TEST,
                       "original_reason": f"執行超過 {max_runtime} 秒；已完成結果已保留，其餘項目未完成",
                       "url": fallback})
+        if name == "電子資源列表":
+            cases[-1].update(resource_record=False, result_sequence=None)
     if not timed_out.is_set() and data is None and connection_error:
         field = "original_reason" if cases[0].get("status") == MANUAL_TEST else "reason"
         cases[0][field] = "圖書館網站連線逾時，請稍後再試或檢查網路"
@@ -362,23 +383,30 @@ def run_suite(suite: tuple[str, str, str], seed: int | None, timeout: int,
     return code, cases, log
 
 def detail_message(title: str, cases: list[dict]) -> str:
+    cases = [case for case in cases if case["suite"] != "電子資源列表" or case.get("resource_record")]
     if not cases:
         return title + "\n\n無"
     lines = [title]
     grouped = {}
     for case in cases:
-        grouped.setdefault(case["suite"], []).append(case)
-    suite_labels = {suite: str(index + 1) for index, suite in enumerate(grouped)}
+        group = (case["suite"], case["suite"] == "電子資源列表" and not case.get("resource_record"))
+        grouped.setdefault(group, []).append(case)
+    suite_labels = {group: str(index + 1) for index, group in enumerate(grouped)}
     cases = [case for group in grouped.values() for case in group]
-    current_suite = None
+    current_group = None
     position_in_suite = 0
     for index, case in enumerate(cases):
-        if case["suite"] != current_suite:
-            current_suite = case["suite"]
+        current_suite = case["suite"]
+        group = (current_suite, current_suite == "電子資源列表" and not case.get("resource_record"))
+        if group != current_group:
+            current_group = group
             position_in_suite = 0
             mark = "✅" if case.get("passed", True) else "❌"
             display_name = SUITE_REPORT_LABELS.get(current_suite, ("", current_suite))[1]
-            heading = f"{suite_labels[current_suite]} {mark}【{line_text(display_name)}】{len(grouped[current_suite])} 筆"
+            if group[1]:
+                display_name += "｜流程異常"
+            unit = "件" if group[1] else "筆"
+            heading = f"{suite_labels[group]} {mark}【{line_text(display_name)}】{len(grouped[group])} {unit}"
         else:
             heading = ""
         position_in_suite += 1
@@ -387,7 +415,7 @@ def detail_message(title: str, cases: list[dict]) -> str:
                      f"第 {line_text(case['position'])} 筆 {line_text(case['resource_name']) or '未取得名稱'}"]
         else:
             entry = [line_text(case["name"])]
-        entry[0] = f"{suite_labels[current_suite]}-{position_in_suite} {entry[0]}"
+        entry[0] = f"{suite_labels[group]}-{position_in_suite} {entry[0]}"
         if case.get("books"):
             for book in case["books"]:
                 book_name = line_text(book.get("name") or "未取得")
@@ -436,6 +464,19 @@ def build_messages(runs: list[dict], when: datetime) -> list[str]:
     return [summary, detail_message("二 未通過明細", failed),
             detail_message("三 通過明細", passed)]
 
+def write_reconciliation_log(run: dict, log: Path) -> None:
+    """對帳與流程診斷只寫本機日誌，不加入 LINE 訊息。"""
+    failures = [case for case in run["cases"] if case.get("resource_record") and not case["passed"]]
+    flow = [case for case in run["cases"] if not case.get("resource_record") and not case["passed"]]
+    status = run["error_list"]
+    matched = (status.get("saved") is True and status.get("failure_count") == len(failures)
+               and status.get("batch_rows") == len(failures))
+    entry = {"resource_failures": len(failures), "flow_errors": flow,
+             "csv": status, "counts_match": matched}
+    with log.open("a", encoding="utf-8") as stream:
+        stream.write("\n[RECONCILE] " + json.dumps(entry, ensure_ascii=False) + "\n")
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -449,6 +490,7 @@ def main() -> int:
     parser.add_argument("--seed", type=int)
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
     parser.add_argument("--max-runtime", type=int, help="覆寫每項測試上限秒數；未指定時依項目設定")
+    parser.add_argument("--progress-file", type=Path, help="電子資源列表使用獨立進度檔")
     parser.add_argument("--headless", action="store_true", help="背景執行 Chrome；預設顯示瀏覽器")
     parser.add_argument("--only", choices=[suite[0] for suite in SUITES],
                         help="只執行指定測試並回報 LINE；未指定時執行全部項目")
@@ -484,8 +526,17 @@ def run_tests(args) -> int:
         for suite in selected_suites:
             runtime_limit = args.max_runtime or suite_runtime_limit(suite[0], args.timeout)
             print(f"正在執行：{suite[0]}（最多 {runtime_limit} 秒）...", flush=True)
-            code, cases, log = run_suite(suite, args.seed, args.timeout, runtime_limit, stamp, args.headless)
-            runs.append({"name": suite[0], "code": code, "cases": cases})
+            error_list_status = {} if suite[0] == "電子資源列表" else None
+            options = {"error_list_status": error_list_status} if error_list_status is not None else {}
+            if suite[0] == "電子資源列表" and getattr(args, "progress_file", None) is not None:
+                options["progress_file"] = args.progress_file
+            code, cases, log = run_suite(suite, args.seed, args.timeout, runtime_limit, stamp, args.headless,
+                                        **options)
+            run = {"name": suite[0], "code": code, "cases": cases}
+            if error_list_status is not None:
+                run["error_list"] = error_list_status
+                write_reconciliation_log(run, log)
+            runs.append(run)
             save_combined_report(combined, runs)
             print(f"{suite[0]}：{'通過' if code == 0 else '失敗'}；紀錄：{log}", flush=True)
         messages = build_messages(runs, datetime.now().astimezone())

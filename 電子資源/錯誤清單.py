@@ -1,4 +1,4 @@
-"""以單一 CSV 累計各類報錯資源，保留歷史次數及恢復狀態。"""
+"""每次資源報錯各存一列，以批次及原始結果序號避免重讀重複寫入。"""
 from __future__ import annotations
 
 import csv
@@ -18,6 +18,7 @@ FIELDS = ("資源識別碼", "資源類型", "資源名稱", "清單筆次", "�
           "HTTP狀態", "失敗原因", "連線註解", "目的網址", "首次報錯時間", "最近報錯時間",
           "報錯次數", "最近檢測時間", "最近檢測結果", "最近檢測批次", "來源報告")
 MANUAL_FIELDS = ("人工測試", "簽名")
+EVENT_FIELDS = ("報錯批次", "批次內序號")
 TAIPEI = timezone(timedelta(hours=8))
 
 
@@ -44,10 +45,37 @@ def find_row(rows: list[dict], category: str, key: str, name: str) -> dict | Non
     return matches[0] if len(matches) == 1 else None
 
 
+def is_resource_result(item: object) -> bool:
+    """CSV 與 LINE 共用的資源篩選；流程異常不算資源報錯。"""
+    return (isinstance(item, dict) and item.get("category") in CATEGORIES
+            and bool(str(item.get("name") or "").strip())
+            and str(item.get("name") or "").strip() not in ("清單或進度檢查", "檢測準備")
+            and type(item.get("success")) is bool)
+
+
+def matching_rows(rows: list[dict], category: str, key: str, name: str) -> list[dict]:
+    """同一資源可有多次報錯；無識別碼時僅接受不歧義的同名資源。"""
+    candidates = [row for row in rows if row["資源類型"] == category]
+    same_name = [row for row in candidates if row["資源名稱"] == name]
+    keys = {row["資源識別碼"] for row in same_name if row["資源識別碼"]}
+    if key:
+        return [row for row in candidates if row["資源識別碼"] == key
+                or (row["資源名稱"] == name and not row["資源識別碼"] and not (keys - {key}))]
+    return same_name if len(keys) <= 1 else []
+
+
+def event_id(row: dict) -> tuple[str, str] | None:
+    batch, sequence = row.get("報錯批次"), row.get("批次內序號")
+    return (batch, sequence) if batch and sequence else None
+
+
 def merge_legacy_rows(rows: list[dict], legacy: list[dict]) -> None:
     """清理中斷後可再次匯入，不重複累計已存在的歷史紀錄。"""
     for item in legacy:
-        row = find_row(rows, item["資源類型"], item["資源識別碼"], item["資源名稱"])
+        identity = event_id(item)
+        row = (next((row for row in rows if event_id(row) == identity), None) if identity
+               else find_row([row for row in rows if not event_id(row)],
+                             item["資源類型"], item["資源識別碼"], item["資源名稱"]))
         if row is None:
             rows.append(item.copy())
             continue
@@ -66,8 +94,8 @@ def merge_legacy_rows(rows: list[dict], legacy: list[dict]) -> None:
 
 
 def update(results: list[dict], batch: str, *, directory: Path | None = None,
-           checked_at: str | None = None, source: str = "") -> None:
-    """同批次重讀不重複計數；未測到的資源保留，純清單／登入錯誤不列入。"""
+           checked_at: str | None = None, source: str = "") -> dict:
+    """每筆失敗新增一列；歷史列保留，成功只更新恢復狀態與最近檢測欄位。"""
     directory = directory if directory is not None else DIRECTORY
     checked_at = checked_at or datetime.now(TAIPEI).isoformat(timespec="seconds")
     directory.mkdir(parents=True, exist_ok=True)
@@ -76,7 +104,7 @@ def update(results: list[dict], batch: str, *, directory: Path | None = None,
         path = directory / FILENAME
         original_fields, rows = read_csv(path) if path.exists() else ([], [])
         fields = list(original_fields or FIELDS)
-        for field in MANUAL_FIELDS:
+        for field in (*MANUAL_FIELDS, *EVENT_FIELDS):
             if field not in fields:
                 fields.append(field)
         before = [row.copy() for row in rows]
@@ -86,41 +114,59 @@ def update(results: list[dict], batch: str, *, directory: Path | None = None,
             legacy_fields, legacy_rows = read_csv(legacy_path)
             fields.extend(field for field in legacy_fields if field not in fields)
             merge_legacy_rows(rows, legacy_rows)
-        for raw_item in results:
+        # 舊版彙總列沒有事件序號，完整保留，不推測已被合併的過往報錯。
+        for row in rows:
+            for field in fields:
+                row.setdefault(field, "")
+        recorded = {event_id(row) for row in rows if event_id(row)}
+        failure_count = 0
+        for sequence, raw_item in enumerate(results, 1):
+            if not isinstance(raw_item, dict):
+                continue
             item = normalize_manual_result(raw_item)
+            if not is_resource_result(item):
+                continue
             category = item.get("category")
             name = str(item.get("name") or "").strip()
-            if (category not in CATEGORIES or not name
-                    or name in ("清單或進度檢查", "檢測準備")
-                    or type(item.get("success")) is not bool):
-                continue
             key = item.get("resource_key") or ""
-            row = find_row(rows, category, key, name)
-            if row is None:
-                if item["success"]:
-                    continue
-                row = dict.fromkeys(fields, "")
-                row.update({"資源識別碼": key, "資源類型": category, "資源名稱": name,
-                            "首次報錯時間": checked_at, "報錯次數": "0"})
-                rows.append(row)
-            if row["最近檢測時間"] > checked_at:
+            previous = matching_rows(rows, category, key, name)
+            if item["success"]:
+                for row in previous:
+                    if row["最近檢測時間"] > checked_at:
+                        continue
+                    if (row.get("報錯批次") == batch
+                            and int(row["批次內序號"]) >= sequence):
+                        # 重讀報告時，較早的成功不能恢復同批較晚的失敗。
+                        continue
+                    row.update({"資源識別碼": key or row["資源識別碼"], "追蹤狀態": "已恢復",
+                                "最近檢測結果": "通過", "最近檢測時間": checked_at,
+                                "最近檢測批次": batch})
                 continue
-            same_batch = row["最近檢測批次"] == batch
-            row.update({"資源識別碼": key or row["資源識別碼"], "資源名稱": name,
+            failure_count += 1
+            identity = (batch, str(sequence))
+            if identity in recorded:
+                continue
+            row = dict.fromkeys(fields, "")
+            row.update({"資源識別碼": key, "資源類型": category, "資源名稱": name,
                         "清單筆次": str(item.get("position", "")),
-                        "追蹤狀態": "已恢復" if item["success"] else "待確認",
-                        "最近檢測結果": ("通過" if item["success"] else
-                                     MANUAL_TEST if item.get("status") == MANUAL_TEST else "未通過"),
+                        "追蹤狀態": "待確認",
+                        "最近檢測結果": MANUAL_TEST if item.get("status") == MANUAL_TEST else "未通過",
                         "最近檢測時間": checked_at, "最近檢測批次": batch,
-                        "來源報告": source})
-            if not item["success"]:
-                row.update({"錯誤狀態": item.get("status", "未檢查"),
-                            "HTTP狀態": str(item.get("http_status") or ""),
-                            "失敗原因": item.get("reason", ""),
-                            "連線註解": item.get("connection_note", ""),
-                            "目的網址": clean_url(item.get("connection_url") or ""),
-                            "最近報錯時間": checked_at,
-                            "報錯次數": str(int(row["報錯次數"]) + (not same_batch))})
+                        "來源報告": source, "報錯批次": batch, "批次內序號": str(sequence),
+                        "錯誤狀態": item.get("status", "未檢查"),
+                        "HTTP狀態": str(item.get("http_status") or ""),
+                        "失敗原因": item.get("reason", ""),
+                        "連線註解": item.get("connection_note", ""),
+                        "目的網址": clean_url(item.get("connection_url") or ""),
+                        "首次報錯時間": checked_at, "最近報錯時間": checked_at,
+                        "報錯次數": str(max((int(old["報錯次數"]) for old in previous), default=0) + 1)})
+            # 較舊報告補存時，沿用已知的較新恢復狀態，不回退追蹤結果。
+            latest = max(reversed(previous), key=lambda old: old["最近檢測時間"], default=None)
+            if latest and latest["最近檢測時間"] > checked_at:
+                for field in ("追蹤狀態", "最近檢測結果", "最近檢測時間", "最近檢測批次"):
+                    row[field] = latest[field]
+            rows.append(row)
+            recorded.add(identity)
         if fields != original_fields or rows != before:
             temporary = None
             try:
@@ -136,3 +182,6 @@ def update(results: list[dict], batch: str, *, directory: Path | None = None,
                     temporary.unlink(missing_ok=True)
         for legacy_path in legacy_paths:
             legacy_path.unlink()
+        return {"batch": batch, "failure_count": failure_count,
+                "batch_rows": sum(row.get("報錯批次") == batch for row in rows),
+                "total_rows": len(rows)}
