@@ -5,6 +5,7 @@ import csv
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
+import re
 import tempfile
 
 from 電子資源.操作觀測 import clean_url
@@ -22,7 +23,33 @@ EVENT_FIELDS = ("報錯批次", "批次內序號")
 TAIPEI = timezone(timedelta(hours=8))
 
 
-def read_csv(path: Path) -> tuple[list[str], list[dict]]:
+def is_date_separator(row: dict) -> bool:
+    values = [value for value in row.values() if value]
+    return len(values) == 1 and re.fullmatch(r"以下為\d{1,2}/\d{1,2} 測試內容", values[0]) is not None
+
+
+def dated_rows(rows: list[dict], fields: list[str]) -> list[dict]:
+    """依原報錯日期插入分隔列，保留資源列的內容與先後順序。"""
+    output = []
+    previous_date = None
+    for row in rows:
+        value = row["首次報錯時間"] or row["最近報錯時間"]
+        try:
+            checked = datetime.fromisoformat(value)
+            checked = checked.replace(tzinfo=TAIPEI) if checked.tzinfo is None else checked.astimezone(TAIPEI)
+            date = checked.date()
+        except ValueError:
+            date = None
+        if date is not None and date != previous_date:
+            separator = dict.fromkeys(fields, "")
+            separator[fields[0]] = f"以下為{date.month}/{date.day} 測試內容"
+            output.append(separator)
+        output.append(row)
+        previous_date = date
+    return output
+
+
+def read_csv(path: Path, *, include_separators: bool = False) -> tuple[list[str], list[dict]]:
     """依欄名驗證自動欄位，保留人工欄位、額外欄位及原始順序。"""
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
@@ -33,7 +60,7 @@ def read_csv(path: Path) -> tuple[list[str], list[dict]]:
         rows = list(reader)
         if any(None in row or any(value is None for value in row.values()) for row in rows):
             raise ValueError(f"錯誤資源清單資料欄數不正確：{path}")
-        return fields, rows
+        return fields, rows if include_separators else [row for row in rows if not is_date_separator(row)]
 
 
 def find_row(rows: list[dict], category: str, key: str, name: str) -> dict | None:
@@ -102,12 +129,12 @@ def update(results: list[dict], batch: str, *, directory: Path | None = None,
     # 所有分類共用同一份檔案與鎖；舊檔成功保存後才移除。
     with exclusive(ROOT / ".local" / "錯誤資源清單.lock"):
         path = directory / FILENAME
-        original_fields, rows = read_csv(path) if path.exists() else ([], [])
+        original_fields, stored_rows = read_csv(path, include_separators=True) if path.exists() else ([], [])
+        rows = [row.copy() for row in stored_rows if not is_date_separator(row)]
         fields = list(original_fields or FIELDS)
         for field in (*MANUAL_FIELDS, *EVENT_FIELDS):
             if field not in fields:
                 fields.append(field)
-        before = [row.copy() for row in rows]
         legacy_paths = [directory / f"{category}.csv" for category in CATEGORIES
                         if (directory / f"{category}.csv").exists()]
         for legacy_path in legacy_paths:
@@ -167,7 +194,8 @@ def update(results: list[dict], batch: str, *, directory: Path | None = None,
                     row[field] = latest[field]
             rows.append(row)
             recorded.add(identity)
-        if fields != original_fields or rows != before:
+        output_rows = dated_rows(rows, fields)
+        if fields != original_fields or output_rows != stored_rows:
             temporary = None
             try:
                 with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8-sig", newline="",
@@ -175,7 +203,7 @@ def update(results: list[dict], batch: str, *, directory: Path | None = None,
                     temporary = Path(stream.name)
                     writer = csv.DictWriter(stream, fieldnames=fields)
                     writer.writeheader()
-                    writer.writerows(rows)
+                    writer.writerows(output_rows)
                 os.replace(temporary, path)
             finally:
                 if temporary is not None:

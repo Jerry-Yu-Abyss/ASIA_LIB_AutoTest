@@ -25,8 +25,7 @@ class ErrorListTests(unittest.TestCase):
         return errors.update(items, batch, directory=self.directory, checked_at=at)
 
     def rows(self, category="資料庫"):
-        with (self.directory / errors.FILENAME).open(encoding="utf-8-sig", newline="") as stream:
-            rows = list(csv.DictReader(stream))
+        _, rows = errors.read_csv(self.directory / errors.FILENAME)
         return rows if category is None else [row for row in rows if row["資源類型"] == category]
 
     def write_legacy(self, category, rows):
@@ -51,6 +50,62 @@ class ErrorListTests(unittest.TestCase):
                        resource_key="key-a", success=False, status="HTTP 403", http_status=403,
                        reason="拒絕存取", connection_url="https://user:secret@example.org/a?token=secret#x"),
                 **changes}
+
+    def test_date_separators_are_inserted_once_per_day_and_excluded_from_counts(self):
+        self.update([self.item()], "first")
+        self.update([self.item()], "same-day", "2026-12-08T18:00:00+08:00")
+        stats = self.update([self.item()], "next-day", "2026-12-28T09:00:00+08:00")
+        _, physical = errors.read_csv(self.directory / errors.FILENAME, include_separators=True)
+        self.assertEqual([row["資源識別碼"] for row in physical],
+                         ["以下為12/8 測試內容", "key-a", "key-a", "以下為12/28 測試內容", "key-a"])
+        self.assertEqual(stats, {"batch": "next-day", "failure_count": 1, "batch_rows": 1, "total_rows": 3})
+        self.assertEqual(len(self.rows(None)), 3)
+        self.assertEqual([row["報錯次數"] for row in self.rows()], ["1", "2", "3"])
+        before = (self.directory / errors.FILENAME).read_bytes()
+        self.update([self.item()], "next-day", "2026-12-28T09:05:00+08:00")
+        self.assertEqual((self.directory / errors.FILENAME).read_bytes(), before)
+
+    def test_adding_separators_to_existing_csv_preserves_all_resource_data(self):
+        self.update([self.item()])
+        row = self.rows()[0]
+        row.update({"人工測試": '已確認, "可用"\n待追蹤', "簽名": "測試人員", "備註": "需保留"})
+        fields = ["簽名", *errors.FIELDS, "備註", *errors.EVENT_FIELDS, "人工測試"]
+        self.write_csv(fields, [row])
+        self.update([])
+        actual_fields, actual = errors.read_csv(self.directory / errors.FILENAME)
+        self.assertEqual(actual_fields, fields)
+        self.assertEqual(actual, [row])
+        _, physical = errors.read_csv(self.directory / errors.FILENAME, include_separators=True)
+        self.assertEqual(physical[0]["簽名"], "以下為12/8 測試內容")
+        self.assertTrue(all(not value for field, value in physical[0].items() if field != "簽名"))
+
+    def test_recovery_does_not_move_original_failure_to_another_date(self):
+        self.update([self.item()])
+        stats = self.update([self.item(success=True)], "recovered", "2026-12-28T09:00:00+08:00")
+        _, physical = errors.read_csv(self.directory / errors.FILENAME, include_separators=True)
+        self.assertEqual(len(physical), 2)
+        self.assertEqual(physical[0]["資源識別碼"], "以下為12/8 測試內容")
+        self.assertEqual(physical[1]["追蹤狀態"], "已恢復")
+        self.assertEqual(stats["batch_rows"], 0)
+        self.assertEqual(stats["total_rows"], 1)
+
+    def test_date_separators_use_taipei_dates_and_distinguish_years(self):
+        self.update([self.item()], "one", "2026-12-27T17:00:00+00:00")
+        self.update([self.item()], "two", "2026-12-28T10:00:00+08:00")
+        self.update([self.item()], "three", "2027-12-28T10:00:00+08:00")
+        _, physical = errors.read_csv(self.directory / errors.FILENAME, include_separators=True)
+        self.assertEqual([row["資源識別碼"] for row in physical if errors.is_date_separator(row)],
+                         ["以下為12/28 測試內容", "以下為12/28 測試內容"])
+        self.assertEqual(len(self.rows()), 3)
+
+    def test_separator_text_inside_a_resource_or_manual_note_is_not_removed(self):
+        self.update([self.item(name="以下為12/28 測試內容")])
+        row = self.rows()[0]
+        row["人工測試"] = "以下為12/28 測試內容"
+        fields = [*errors.FIELDS, *errors.MANUAL_FIELDS, *errors.EVENT_FIELDS]
+        self.write_csv(fields, [row])
+        self.update([])
+        self.assertEqual(self.rows(), [row])
 
     def test_single_csv_roundtrip_includes_categories_and_excludes_non_resource_failures(self):
         self.update([self.item(), self.item(category="電子書", resource_key="book"),
